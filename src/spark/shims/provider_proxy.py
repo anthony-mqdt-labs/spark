@@ -53,6 +53,7 @@ from spark.shims.chatgpt_responses import (
     chat_to_responses,
     error_status,
     models_payload,
+    to_chat_chunk,
     to_chat_completion,
 )
 from spark.shims.openai_filter_proxy import _HOP_HEADERS, MAX_BODY_BYTES, _adopted_server
@@ -172,6 +173,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
         return len(body)
+
+    def _sse(self, obj: dict) -> None:
+        """One Chat Completions chunk — flush immediately so TTFT survives."""
+        self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+        self.wfile.flush()
 
     def _error(self, code: int, message: str) -> int:
         # OpenAI-shaped, so SDKs surface the message instead of a parse error.
@@ -325,15 +331,22 @@ class _Handler(BaseHTTPRequestHandler):
             conn.close()
 
     def _chat_via_responses(self, body: bytes, rec: dict) -> None:
-        """Chat Completions in → Responses (stream) upstream → one chat.completion out."""
+        """Chat Completions in → Responses (stream) upstream → Chat out.
+
+        Non-streaming callers get one ``chat.completion``; ``stream: true``
+        callers get Chat Completions SSE chunks relayed as the upstream deltas
+        arrive (upstream is always streamed, per SIWC).
+        """
         try:
-            req, dropped = chat_to_responses(json.loads(body or b"null"))
+            doc = json.loads(body or b"null")
+            req, dropped = chat_to_responses(doc)
         except ValueError as exc:  # TranslationError is a ValueError, as is bad JSON
             param = exc.param if isinstance(exc, TranslationError) else "body"
             rec.update(status=400, outcome="translation_refused", param=param)
             self._error(400, f"{param}: {exc}")
             return
-        rec.update(translated=True, dropped=dropped)
+        want_stream = isinstance(doc, dict) and doc.get("stream") is True
+        rec.update(translated=True, dropped=dropped, stream=want_stream)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         sent_req = self._send(
             "POST", _base_path() + "/responses", json.dumps(req).encode(), headers, rec
@@ -365,6 +378,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if want_stream:
+                self._stream_chat(req["model"], resp, col, rec, dropped)
+                return
             for line in iter(resp.readline, b""):
                 col.feed_line(line.decode("utf-8", "replace"))
                 if col.done:
@@ -372,7 +388,13 @@ class _Handler(BaseHTTPRequestHandler):
             col.close()
         except (OSError, http.client.HTTPException) as exc:
             rec.update(status=502, outcome="stream_aborted", error_type=type(exc).__name__)
-            self._error(502, f"provider stream aborted ({type(exc).__name__})")
+            # A streaming reply is already committed: report the failure in-band
+            # instead of trying to write a second HTTP status.
+            if want_stream:
+                self._sse({"error": {"message": f"provider stream aborted ({type(exc).__name__})"}})
+                self._sse_done()
+            else:
+                self._error(502, f"provider stream aborted ({type(exc).__name__})")
             return
         finally:
             conn.close()
@@ -387,7 +409,9 @@ class _Handler(BaseHTTPRequestHandler):
             rec.update(status=502, outcome="stream_incomplete")
             self._error(502, "provider stream ended before response.completed")
             return
-        out = to_chat_completion(req["model"], col.text, col.usage, col.finish, rec["request_id"])
+        out = to_chat_completion(
+            req["model"], col.text, col.usage, col.finish, rec["request_id"], col.tool_calls
+        )
         rec.update(
             status=200,
             outcome="ok",
@@ -395,6 +419,80 @@ class _Handler(BaseHTTPRequestHandler):
             completion_tokens=out["usage"]["completion_tokens"],
         )
         self._json(200, out)
+
+    def _sse_done(self) -> None:
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def _stream_chat(
+        self, model: str, resp, col: ResponseCollector, rec: dict, dropped: list[str]
+    ) -> None:
+        """Relay Responses deltas as Chat Completions chunks, immediately."""
+        rid = rec["request_id"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            for line in iter(resp.readline, b""):
+                ev = col.feed_line(line.decode("utf-8", "replace"))
+                if not isinstance(ev, dict):
+                    continue
+                kind = ev.get("type")
+                if kind == "response.output_text.delta":
+                    self._sse(to_chat_chunk(model, rid, {"content": str(ev.get("delta") or "")}))
+                elif kind == "response.function_call_arguments.delta":
+                    found = col.call_for_item(str(ev.get("item_id") or ""))
+                    if found is not None:
+                        index, call = found
+                        self._sse(
+                            to_chat_chunk(
+                                model,
+                                rid,
+                                {
+                                    "tool_calls": [
+                                        {
+                                            "index": index,
+                                            "id": call["id"],
+                                            "type": "function",
+                                            "function": {
+                                                "name": call["function"]["name"],
+                                                "arguments": str(ev.get("delta") or ""),
+                                            },
+                                        }
+                                    ]
+                                },
+                            )
+                        )
+                if col.done:
+                    break
+            col.close()
+        except (OSError, http.client.HTTPException) as exc:
+            rec.update(status=502, outcome="stream_aborted", error_type=type(exc).__name__)
+            self._sse({"error": {"message": f"provider stream aborted ({type(exc).__name__})"}})
+            self._sse_done()
+            return
+        if col.error is not None:
+            rec.update(
+                status=error_status(col.error),
+                outcome="response_failed",
+                code=col.error.get("code"),
+            )
+            if col.error.get("code") == "subscription_sharing_unsupported_capability":
+                _log("error", "translation_gap", param=col.error.get("param"), dropped=dropped)
+            self._sse({"error": col.error})
+            self._sse_done()
+            return
+        if not col.done:
+            rec.update(status=502, outcome="stream_incomplete")
+            self._sse({"error": {"message": "provider stream ended before response.completed"}})
+            self._sse_done()
+            return
+        self._sse(to_chat_chunk(model, rid, {}, col.finish, col.usage))
+        self._sse_done()
+        rec.update(
+            status=200, outcome="ok", finish=col.finish, completion_tokens=col.usage.get("output_tokens")
+        )
 
     do_GET = _handle
     do_POST = _handle

@@ -28,4 +28,4 @@ paths:
   - "tests/test_provider_proxy.py"
 
 remaining:
-  - "P6 live smoke: operator stores keys, then spark run openrouter / deepseek + one curl each."
+  - "P6 live smoke: operator stores keys, then spark run openrouter / deepseek + one curl each. Deferred by operator 2026-11-28."

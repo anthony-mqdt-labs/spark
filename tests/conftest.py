@@ -41,6 +41,13 @@ def _isolate_telemetry(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_hub_cache(tmp_path, monkeypatch):
+    """Tests must never discover the operator's real HF cache. Individual
+    tests that need a seeded cache set their own HF_HUB_CACHE afterwards."""
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hfcache-isolated"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_secret_registry():
     """Run each test with a clean secret registry, restoring it afterwards."""
     from spark import redaction

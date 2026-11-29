@@ -7,15 +7,20 @@ This proxy binds the published port, spawns the real server on an ephemeral
 loopback port as its child, and passes everything through untouched — except
 ``GET /v1/models``, which it answers locally from disk truth:
 
-* first: the served model id (``--served-id``),
+* first: the served model's *public* id (``--public-id``, default ``--served-id``),
 * then: every other model this server could serve, i.e. registered entries
-  with weights on disk whose format is mlx-compatible, as the API id a client
-  must send (hub repo id, or store path — the same rule the launch path uses).
+  with weights on disk whose format is mlx-compatible.
+
+Store-backed models are published under their short registry alias: an absolute
+path is not a usable id for CLIs that validate model names (pi, omp). Request
+bodies carrying a published alias are rewritten to the backend's real id before
+forwarding, so the alias is a genuine API id, not just a label. Hub-backed
+models keep their repo id. Generation is never blocked: a direct request for an
+unlisted id still proxies through (the backend lazy-loads it or fails on its
+own terms).
 
 Anything else cached (embeddings, speech, partials, unregistered weights,
-foreign formats) is dropped from the listing. Generation is never blocked:
-a direct request for an unlisted id still proxies through (the backend
-lazy-loads it or fails on its own terms).
+foreign formats) is dropped from the listing.
 
 Lifecycle (single child from the supervisor's view):
 * the proxy waits for the backend's health gate before reporting ready itself
@@ -74,7 +79,12 @@ def _parse_args(argv=None):
     p.add_argument(
         "--upstream", required=True, help="Backend base URL, e.g. http://127.0.0.1:8099."
     )
-    p.add_argument("--served-id", default="", help="API id of the launched model (listed first).")
+    p.add_argument("--served-id", default="", help="Backend id of the launched model.")
+    p.add_argument(
+        "--public-id",
+        default="",
+        help="Public API id for the launched model (defaults to --served-id).",
+    )
     p.add_argument("--health-path", default="/v1/models")
     p.add_argument("--ready-timeout-s", type=float, default=240.0)
     p.add_argument(
@@ -98,25 +108,54 @@ def _parse_args(argv=None):
     return args
 
 
-def allowed_ids(served_id: str) -> list[str]:
-    """Served id first, then every other registered+present mlx-servable id."""
+def _served_public_id(served_id: str, public_id: str = "") -> str:
+    return public_id or served_id
+
+
+def _registry_ids() -> dict[str, str]:
+    """public API id → backend id for every registered+present servable model.
+
+    Store-backed models get their registry alias as the public id (an absolute
+    path is not a valid id for consumers that validate model names); hub-backed
+    models keep the repo id the backend already understands.
+    """
     try:
         from spark.config.paths import resolve_paths
         from spark.inventory import build_inventory
     except ImportError:
-        return [served_id] if served_id else []
+        return {}
     try:
         paths = resolve_paths()
         inv = build_inventory(paths, config=None, with_bytes=False)
     except Exception:  # noqa: BLE001 — listing must degrade to served-only, never 500
-        return [served_id] if served_id else []
-    ids = [served_id] if served_id else []
+        return {}
+    out: dict[str, str] = {}
     for entry, _avail in inv.runnable_registered:
         if entry.model_format not in SERVABLE_FORMATS:
             continue
-        api_id = entry.path or entry.hf_repo or entry.id
-        if api_id and api_id not in ids:
-            ids.append(api_id)
+        actual = entry.path or entry.hf_repo or entry.id
+        public = entry.id if entry.path else actual
+        if actual and public:
+            out[public] = actual
+    return out
+
+
+def api_id_map(served_id: str, public_id: str = "", registry: dict | None = None) -> dict[str, str]:
+    """Every published id that differs from what the backend must receive."""
+    out = _registry_ids() if registry is None else registry
+    public = _served_public_id(served_id, public_id)
+    if public and public != served_id:
+        out[public] = served_id
+    return {pub: actual for pub, actual in out.items() if pub != actual}
+
+
+def allowed_ids(served_id: str, public_id: str = "", registry: dict | None = None) -> list[str]:
+    """Served public id first, then every other registered+present servable id."""
+    served_public = _served_public_id(served_id, public_id)
+    ids = [served_public] if served_public else []
+    for public in _registry_ids() if registry is None else registry:
+        if public and public not in ids:
+            ids.append(public)
     return ids
 
 
@@ -126,8 +165,8 @@ _MODELS_CACHE: dict = {"ids": None, "built_at": 0.0}
 _MODELS_LOCK = threading.RLock()
 
 
-def _refresh_allowed_ids(served_id: str | None = None) -> list[str]:
-    """Recompute and cache the roster — the single disk-scanning seam.
+def _refresh_allowed_ids(served_id: str | None = None, public_id: str | None = None) -> list[str]:
+    """Recompute roster and alias map — the single disk-scanning seam.
 
     Called once at startup (see :func:`main`) and again after the TTL expires.
     A lock makes concurrent handler threads share one rebuild rather than each
@@ -135,7 +174,10 @@ def _refresh_allowed_ids(served_id: str | None = None) -> list[str]:
     """
     with _MODELS_LOCK:
         sid = _STATE.get("served_id", "") if served_id is None else served_id
-        ids = allowed_ids(sid)
+        pid = _STATE.get("public_id", "") if public_id is None else public_id
+        registry = _registry_ids()  # one disk scan per TTL window
+        _STATE["id_map"] = api_id_map(sid, pid, registry)
+        ids = allowed_ids(sid, pid, registry)
         _MODELS_CACHE["ids"] = ids
         _MODELS_CACHE["built_at"] = time.monotonic()
         return ids
@@ -200,6 +242,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path
         is_models = _is_models_request(self)
         if is_models and _STATE.get("upstream_ready"):
             self._send_json(200, models_payload())
@@ -219,6 +262,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(length) if length else None
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_HEADERS}
+        # A published alias is a real API id for clients, but the backend needs
+        # the path/repo it resolved at launch. Rewrite only the `model` field of
+        # JSON bodies; every other byte of the request passes through untouched.
+        if body and self.command == "POST" and path.startswith("/v1/"):
+            id_map = _STATE.get("id_map") or {}
+            try:
+                doc = json.loads(body)
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict) and isinstance(doc.get("model"), str):
+                actual = id_map.get(doc["model"])
+                if actual and actual != doc["model"]:
+                    doc["model"] = actual
+                    body = json.dumps(doc).encode()
+                    fwd["Content-Length"] = str(len(body))
         conn = None
         try:
             conn = _upstream(_STATE["upstream"])
@@ -358,6 +416,7 @@ def main(argv=None) -> int:
     _STATE.update(
         upstream=urllib.parse.urlparse(args.upstream),
         served_id=args.served_id,
+        public_id=args.public_id,
         upstream_ready=False,
     )
     # Consume the handoff: the fd belongs to this proxy, not to the backend we
@@ -411,6 +470,7 @@ def main(argv=None) -> int:
             return 1
         # Prime the roster while still single-threaded, before the ready flag
         # lets handler threads answer /v1/models.
+        # public_id is read from _STATE, so a one-arg seam stays testable.
         _refresh_allowed_ids(args.served_id)
         _STATE["upstream_ready"] = True
         threading.Thread(

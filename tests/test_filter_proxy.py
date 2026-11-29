@@ -67,10 +67,11 @@ def test_allowed_ids_is_served_first_then_runnable_mlx(monkeypatch):
     monkeypatch.setattr(spark.inventory, "build_inventory", lambda *a, **k: _Inv(_entries()))
     ids = _proxy().allowed_ids("served-model")
     assert ids[0] == "served-model"
-    # Hub repo id and store path both addressable; unknown-format and
-    # non-mlx formats excluded; unregistered never listed.
+    # Hub repo id and the store entry's short alias are both addressable;
+    # unknown-format and non-mlx formats excluded; unregistered never listed.
     assert "org/Hub" in ids
-    assert "/w/store" in ids
+    assert "reg-store" in ids
+    assert "/w/store" not in ids
     assert "pending" in ids  # format "any" counts as servable
     assert "org/Unregistered-8bit" not in ids
     assert "org/G" not in ids
@@ -93,6 +94,29 @@ def test_allowed_ids_degrades_to_served_only(monkeypatch):
 
     monkeypatch.setattr(spark.inventory, "build_inventory", _boom)
     assert _proxy().allowed_ids("served-model") == ["served-model"]
+
+
+def test_api_id_map_rewrites_store_alias_and_served_public_id(monkeypatch):
+    import spark.inventory
+
+    monkeypatch.setattr(spark.inventory, "build_inventory", lambda *a, **k: _Inv(_entries()))
+    proxy = _proxy()
+    mapping = proxy.api_id_map("/w/store", "my-model")
+    assert mapping["reg-store"] == "/w/store"
+    assert mapping["my-model"] == "/w/store"
+    # Hub ids already work for the backend: no rewrite needed.
+    assert "org/Hub" not in mapping
+    assert proxy.allowed_ids("/w/store", "my-model")[0] == "my-model"
+
+
+def test_api_id_map_degrades_to_served_alias(monkeypatch):
+    import spark.inventory
+
+    def _boom(*a, **k):
+        raise OSError("no disk")
+
+    monkeypatch.setattr(spark.inventory, "build_inventory", _boom)
+    assert _proxy().api_id_map("/w/store", "my-model") == {"my-model": "/w/store"}
 
 
 @pytest.mark.parametrize("url", ["http://", "http:///v1/models"])
@@ -153,6 +177,7 @@ def test_proxied_launch_shape(config, tmp_path):
     assert cmd[1].endswith("openai_filter_proxy.py")
     assert ["--host", "127.0.0.1", "--port", "8095"] == cmd[2:6]
     assert "--served-id" in cmd and "org/M" in cmd
+    assert cmd[cmd.index("--public-id") + 1] == "org/M"
     sep = cmd.index("--")
     inner = cmd[sep + 1 :]
     assert inner[0] == "mlx_lm.server"
@@ -163,6 +188,17 @@ def test_proxied_launch_shape(config, tmp_path):
     upstream = cmd[cmd.index("--upstream") + 1]
     assert upstream.startswith("http://127.0.0.1:")
     assert not upstream.endswith(":8095")
+
+
+def test_filtered_store_entry_publishes_alias(config):
+    from spark.runtimes import get_backend
+
+    backend = get_backend("mlx_lm", config)
+    entry = ModelEntry(id="short-model", path="/w/store", model_format="mlx", backend="mlx_lm")
+    cmd = backend.build_launch_cmd(entry, "127.0.0.1", 8095)
+    assert cmd[cmd.index("--served-id") + 1] == "/w/store"
+    assert cmd[cmd.index("--public-id") + 1] == "short-model"
+    assert backend.api_model_id(entry) == "short-model"
 
 
 def test_unfiltered_launch_unchanged(config):
@@ -329,6 +365,44 @@ def test_proxy_filters_listing_but_passes_through(tmp_path, monkeypatch):
         # Health (non-models GET) passes through to the stub.
         status, _ = _get(base, "/health")
         assert status == 200
+    finally:
+        proc.terminate()
+        proc.wait(timeout=15)
+
+
+def test_proxy_publishes_alias_and_rewrites_request(tmp_path, monkeypatch):
+    """A store-backed model is addressed by its short id; the backend still
+    receives the absolute path it resolved at launch."""
+    from spark.config.paths import SparkPaths
+    from spark.registry import save_model
+
+    home = tmp_path / "sparkhome"
+    paths = SparkPaths(
+        config_dir=home / "config", data_dir=home / "data", cache_dir=home / "cache"
+    ).ensure()
+    store = tmp_path / "weights"
+    store.mkdir()
+    (store / "model.safetensors").write_bytes(b"w" * 16)
+    save_model(
+        ModelEntry(id="short-model", path=str(store), model_format="mlx", backend="mlx_lm"),
+        paths,
+    )
+    monkeypatch.setenv("SPARK_HOME", str(home))
+    proc, base, _stub_port = _run_proxy(
+        tmp_path, str(store), extra_args=["--public-id", "short-model"]
+    )
+    try:
+        _, payload = _get(base, "/v1/models")
+        assert [m["id"] for m in payload["data"]] == ["short-model"]
+        req = urllib.request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps({"model": "short-model", "messages": []}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            echoed = json.loads(r.read())
+        assert echoed["echo"]["model"] == str(store)
     finally:
         proc.terminate()
         proc.wait(timeout=15)

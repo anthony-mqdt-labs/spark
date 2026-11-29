@@ -780,7 +780,9 @@ data dir are the contract:
 
 - `run/instances/<model>.json` — one v1 record per live server, written when the
   server becomes ready, heartbeat-updated while it runs (so a stale file from a
-  `SIGKILL`/power-loss is detectable), and deleted on exit. Fields:
+  `SIGKILL`/power-loss is detectable), and deleted on exit. For a filtered
+  store-backed mlx_lm model this is the short registry alias; the proxy rewrites
+  it to the launch path before forwarding. Fields:
   `schema_version=1`, `session_id`, `pid`, `state="ready"`, `base_url`,
   `port`, `api_contract="openai.chat-completions.v1"`, `model_id` (the exact API
   model id a client must send in the request body), `model_alias` (spark registry
@@ -907,7 +909,9 @@ never orphaned. Opt-in per backend (`[server] filter_models`, default off);
 generation is never gated, only the listing. The proxy **streams** (it never
 buffers a response: `stream: true` is SSE, and buffering turns time-to-first-token
 into total time) and binds its port before the backend loads, answering 503 until
-it is healthy.
+it is healthy. It also publishes store-backed models under their registry alias
+and rewrites the request `model` field back to the backend's path — an absolute
+path is not a valid id for consumers that validate model names (pi, omp).
 
 ### D14. Ids are path components; one rule, enforced at the schema
 A model id names four files (registry TOML, staging JSON, instance manifest,
@@ -1023,7 +1027,7 @@ result), `process_crash`, `restart_scheduled`, `process_exit` (wall time, peak R
 
 ## 12. Testing
 
-`uv run pytest` — ~670 tests, no live LLM/Keychain/network required for the suite (the
+`uv run pytest` — 690 tests, no live LLM/Keychain/network required for the suite (the
 Keychain roundtrip test self-skips off macOS; research uses fake providers and a
 real-subprocess JSON test that needs no model). Coverage spans: config
 merge/precedence, secret redaction + name validation, Keychain roundtrip, probe
@@ -1036,6 +1040,9 @@ key injection, browser-abuse guards, SSE streaming, stall timeout, redirects,
 supervisor launch and crash-restart (`tests/test_provider_proxy.py`).
 The ChatGPT-plan provider is tested against a fake OpenAI that implements the
 documented protocol (`tests/test_chatgpt_provider.py`). The suite covers:
+- Chat Completions ⇄ Responses translation: text, system→`instructions`,
+  function tools via `additional_tools`, tool-call history, streaming
+  (immediate SSE chunks, then a terminal chunk with usage and `[DONE]`);
 - PKCE-checked code exchange, registration vs re-login, and forged
   state/nonce/issuer;
 - eligibility;
@@ -1088,22 +1095,29 @@ personal tool.
 ## 14. Roadmap & known gaps
 
 - **Live-verify `mlx_vlm` / `omlx` / `ollama`** adapters (logic done + unit-tested;
-  only `mlx_lm` and `llama_cpp` proven with a real served model).
-- **ChatGPT plan provider (spec 0005): live sign-in + smoke** pending. Confirm
-  `instructions` is accepted and a ~700-token reply lands under Symbiote's 15 s.
-  Deferred: streaming Chat Completions translation, `tools`, ID-token signature
-  verification, `id_token_hint` to skip the account picker.
-- **Hosted providers: live smoke with real keys** pending (spec 0004 P6). Deferred
-  by design: a local client token on the proxy (today any same-user process can
-  spend the key), model aliasing, upstream connection pooling.
+  only `mlx_lm` and `llama_cpp` proven with a real served model). Deferred by the
+  operator, 2026-11-28.
+- **ChatGPT plan provider (spec 0005)**: live sign-in verified 2026-11-26 with
+  `gpt-6-luna`. Text chat, streaming Chat Completions and function tools are
+  translated; `tools` use SIWC's `additional_tools` input item. Accepted, not
+  implemented: ID-token signature verification — the token comes straight from
+  the token endpoint over TLS, which OIDC Core §3.1.3.7(6) allows in place of a
+  signature check, and a JWKS verifier would add an RSA dependency to a
+  deliberately tiny venv. Also deferred: `id_token_hint` (skips the account
+  picker), non-function tools.
+- **Hosted providers: live smoke with real keys** (spec 0004 P6) deferred by the
+  operator, 2026-11-28. Deferred by design: a local client token on the proxy
+  (today any same-user process can spend the key), model aliasing, upstream
+  connection pooling.
 - **Distribution is local-only by decision**: the editable install *is* the
   deployment; spark is not packaged or published.
-- **Store-backed models have no alias-shaped API id.** `mlx_lm.server` resolves
-  the request `model` field itself, so a model served from the spark store can
-  only be addressed by its absolute path; agent CLIs that validate model ids
-  (pi, omp) silently drop such an entry from their pickers. The catalog publishes
-  the working id per instance (that is what `model_id` is for) — the gap is that a
-  *static* CLI config cannot express it.
+- **Store-backed model ids now work through the mlx_lm filter proxy.**
+  With `[server] filter_models=true`, the proxy publishes the registry alias in
+  `/v1/models` and the instance record's `model_id`, and rewrites that alias to
+  the backend's absolute path on request. Without the proxy there is no
+  rewriting layer, so a store-backed model is still addressed by its path and a
+  static CLI config that validates ids cannot name it. Hub-backed models keep
+  their repo id either way.
 - **Port drift is published, not prevented.** 8095 is preferred; if it is taken,
   spark walks the range, logs `port_drift`, and writes the real endpoint to
   `run/instances/`. A consumer that does not read that file still breaks.

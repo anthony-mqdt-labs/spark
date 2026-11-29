@@ -40,5 +40,14 @@ paths:
 
 live_verified: "2026-11-26"   # operator sign-in; eligible; three models measured
 default_model: "gpt-6-luna"   # operator choice; in the user registry entry, not the repo
+updated: "2026-11-28"
+
+notes: >
+  Streaming Chat Completions translation and function tools (SIWC
+  `additional_tools`) implemented and unit-tested 2026-11-28; not live-verified.
+  ID-token signature verification accepted as unnecessary: the token arrives
+  directly from the token endpoint over TLS (OIDC Core §3.1.3.7(6)), and a JWKS
+  verifier would add an RSA dependency to spark's deliberately tiny venv.
+  `id_token_hint` and non-function tools remain deferred.
 
 remaining: []

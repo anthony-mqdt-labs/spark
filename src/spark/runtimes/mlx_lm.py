@@ -50,6 +50,14 @@ class MlxLmBackend(Backend):
         # mlx_lm.server accepts a local path OR a HF repo id for --model.
         return entry.path or entry.hf_repo or entry.id
 
+    def api_model_id(self, entry: ModelEntry) -> str:
+        """Publish a short alias for store-backed models when the filter proxy
+        is on: it rewrites that alias back to the path the backend resolved.
+        Without the proxy there is no rewriting layer, so keep the launch ref."""
+        if self.rt.server.filter_models and entry.path:
+            return entry.id
+        return super().api_model_id(entry)
+
     def build_launch_cmd(self, entry: ModelEntry, host: str, port: int) -> list[str]:
         if not self.rt.server.filter_models:
             return super().build_launch_cmd(entry, host, port)
@@ -78,6 +86,8 @@ class MlxLmBackend(Backend):
             f"http://127.0.0.1:{upstream_port}",
             "--served-id",
             ref,
+            "--public-id",
+            self.api_model_id(entry),
             "--",
             *inner,
         ]

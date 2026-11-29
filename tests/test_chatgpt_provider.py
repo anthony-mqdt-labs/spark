@@ -33,6 +33,7 @@ from spark.shims.chatgpt_responses import (
     TranslationError,
     chat_to_responses,
     error_status,
+    to_chat_chunk,
     to_chat_completion,
 )
 from tests.helpers import FakeStore
@@ -385,14 +386,21 @@ def test_translation_keeps_roles_joins_systems_and_text_parts():
 @pytest.mark.parametrize(
     "body,param",
     [
-        ({"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True}, "stream"),
         (
             {
                 "model": "m",
                 "messages": [{"role": "user", "content": "x"}],
                 "tools": [{"type": "function"}],
             },
-            "tools",
+            "tools[0].function",
+        ),
+        (
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "x"}],
+                "tool_choice": {"type": "function", "function": {"name": "f"}},
+            },
+            "tool_choice",
         ),
         ({"model": "m", "messages": [{"role": "user", "content": "x"}], "n": 2}, "n"),
         (
@@ -406,7 +414,10 @@ def test_translation_keeps_roles_joins_systems_and_text_parts():
         ({"messages": [{"role": "user", "content": "x"}]}, "model"),
         ({"model": "m", "messages": []}, "messages"),
         ({"model": "m", "messages": [{"role": "system", "content": "only"}]}, "messages"),
-        ({"model": "m", "messages": [{"role": "tool", "content": "x"}]}, "messages[0].role"),
+        (
+            {"model": "m", "messages": [{"role": "tool", "content": "x"}]},
+            "messages[0].tool_call_id",
+        ),
         (
             {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
             "messages[0].content[0]",
@@ -419,6 +430,143 @@ def test_out_of_contract_requests_are_refused_by_name(body, param):
     with pytest.raises(TranslationError) as ei:
         chat_to_responses(body)
     assert ei.value.param == param
+
+
+def test_stream_request_is_translated_not_refused():
+    req, dropped = chat_to_responses(
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True}
+    )
+    assert req["stream"] is True  # upstream always streams; proxy relays chunks
+    assert dropped == []
+
+
+def test_function_tools_use_additional_tools_and_round_trip_history():
+    req, dropped = chat_to_responses(
+        {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city":"NYC"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-1", "content": "sunny"},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "lookup",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+        }
+    )
+    assert req["instructions"] == "be brief"
+    assert req["input"] == [
+        {"role": "user", "content": "weather?"},
+        {
+            "type": "function_call",
+            "call_id": "call-1",
+            "name": "get_weather",
+            "arguments": '{"city":"NYC"}',
+        },
+        {"type": "function_call_output", "call_id": "call-1", "output": "sunny"},
+        {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                    "strict": None,
+                    "description": "lookup",
+                }
+            ],
+        },
+    ]
+    assert dropped == []
+
+
+def test_tool_choice_none_omits_tools():
+    req, _ = chat_to_responses(
+        {
+            "model": "m",
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "none",
+        }
+    )
+    assert not any(i.get("type") == "additional_tools" for i in req["input"])
+
+
+def test_collector_tracks_streamed_tool_calls():
+    events = [
+        {
+            "type": "response.output_item.added",
+            "item": {"type": "function_call", "id": "item-1", "call_id": "call-1", "name": "f"},
+        },
+        {"type": "response.function_call_arguments.delta", "item_id": "item-1", "delta": '{"a":'},
+        {"type": "response.function_call_arguments.delta", "item_id": "item-1", "delta": "1}"},
+        {
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "id": "item-1",
+                "call_id": "call-1",
+                "name": "f",
+                "arguments": '{"a":1}',
+            },
+        },
+        {"type": "response.completed", "response": {"usage": {"output_tokens": 3}}},
+    ]
+    lines = [line for e in events for line in (f"data: {json.dumps(e)}\n", "\n")]
+    c = _collect(lines)
+    assert c.done and c.finish == "tool_calls" and c.tool_calls == [
+        {"id": "call-1", "type": "function", "function": {"name": "f", "arguments": '{"a":1}'}}
+    ]
+    assert c.call_for_item("item-1")[0] == 0
+
+
+def test_collector_reads_tool_calls_from_final_output():
+    final = {
+        "type": "response.completed",
+        "response": {
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "c",
+                    "name": "f",
+                    "arguments": "{}",
+                }
+            ]
+        },
+    }
+    c = _collect([f"data: {json.dumps(final)}\n\n"])
+    assert c.finish == "tool_calls" and c.tool_calls[0]["id"] == "c"
+    out = to_chat_completion("m", "", c.usage, c.finish, "rid", c.tool_calls)
+    assert out["choices"][0]["message"]["tool_calls"] == c.tool_calls
+    assert out["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_chat_chunk_shape():
+    chunk = to_chat_chunk("m", "rid", {"content": "hi"}, "stop", {"output_tokens": 2})
+    assert chunk["object"] == "chat.completion.chunk"
+    assert chunk["choices"][0]["delta"] == {"content": "hi"}
+    assert chunk["choices"][0]["finish_reason"] == "stop"
+    assert chunk["usage"]["completion_tokens"] == 2
 
 
 def _collect(lines):
@@ -733,6 +881,27 @@ def test_symbiote_round_trip(proxy, fake, tmp_path):
         assert tok not in logs
 
 
+def test_streamed_chat_completions_are_relayed_as_chunks(proxy, fake):
+    status, raw = _call(
+        proxy,
+        "POST",
+        "/v1/chat/completions",
+        {**SYMBIOTE_REQ, "stream": True},
+    )
+    assert status == 200
+    payloads = [
+        json.loads(line[len("data: ") :])
+        for line in raw.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert raw.decode().rstrip().endswith("data: [DONE]")
+    assert [p["object"] for p in payloads] == ["chat.completion.chunk"] * 3
+    assert "".join(p["choices"][0]["delta"].get("content", "") for p in payloads) == "Hello"
+    assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
+    assert payloads[-1]["usage"]["completion_tokens"] == 2
+    assert fake.responses_seen[-1]["body"]["stream"] is True
+
+
 def test_models_answered_locally_default_first(proxy, fake):
     calls = fake.models_calls
     t0 = time.monotonic()
@@ -779,7 +948,7 @@ def test_dead_session_is_401_naming_login(proxy, fake, store):
 @pytest.mark.parametrize(
     "path,body,status",
     [
-        ("/v1/chat/completions", {**SYMBIOTE_REQ, "stream": True}, 400),
+        ("/v1/chat/completions", {**SYMBIOTE_REQ, "functions": [{"name": "f"}]}, 400),
         ("/v1/chat/completions", {**SYMBIOTE_REQ, "tools": [{"type": "function"}]}, 400),
         ("/v1/embeddings", {"model": "m", "input": "x"}, 404),
     ],

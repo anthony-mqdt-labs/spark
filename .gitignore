@@ -17,6 +17,9 @@ logs/
 # OS
 .DS_Store
 
+# Local presentation assets (not part of the tool)
+screenshots/
+
 # local Claude Code project state
 .claude/
 

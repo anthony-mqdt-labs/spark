@@ -33,11 +33,15 @@ rates.
 | `developer` / `user` / `assistant` messages | `input` items with the same role |
 | `temperature`, `max_tokens` and other sampling params | dropped. SIWC preview rejects them; Symbiote clamps reply length itself |
 | non-streaming | `stream: true` and `store: false` upstream, collected until `response.completed` |
-| `stream: true`, `tools`, `functions`, `n > 1`, non-text content | **400** naming the field: outside the contract, refused rather than mistranslated |
+| `stream: true` | upstream is always streamed; deltas relayed immediately as Chat Completions SSE chunks |
+| function `tools`, tool-call history | one `additional_tools` input item (SIWC route requirement), `function_call` / `function_call_output` history items |
+| `functions`, `tool_choice` objects, `n > 1`, non-text content | **400** naming the field: outside the contract, refused rather than mistranslated |
 
 Back to Chat Completions: the `output_text` deltas are concatenated into
 `choices[0].message.content`. `usage.output_tokens` becomes
-`completion_tokens`. `response.incomplete` sets `finish_reason: "length"`.
+`completion_tokens`. `response.incomplete` sets `finish_reason: "length"`. When
+the model emits function calls, `choices[0].message.tool_calls` is populated and
+the finish reason is `tool_calls`.
 
 - `GET /v1/models` is answered locally from a cached catalog
   (`visibility == "list"`), refreshed in the background. The registry entry's
@@ -156,9 +160,15 @@ decision, 2026-11-26) with a **parent-side token broker**:
 - **Default model:** `gpt-6-luna` (operator choice). It is listed first in
   `/v1/models` (`data[0].id`).
 
-## 7. Deferred
+## 7. Deferred / resolved
 
-- Streaming Chat Completions translation (`stream: true` → chunks).
-- `tools` translation (SIWC needs namespaced tools).
-- ID token signature verification (needs an RSA dependency).
-- `id_token_hint` and `login_hint` to skip the account selector.
+- **Resolved 2026-11-28:** streaming Chat Completions translation (`stream: true`
+  → immediate SSE chunks) and function-tools translation via `additional_tools`.
+  Unit-tested against a fake OpenAI; not live-verified.
+- **Accepted 2026-11-28:** ID token signature verification. The token arrives
+  directly from the token endpoint over TLS, which OIDC Core §3.1.3.7(6) allows
+  in place of a signature check; a JWKS verifier would add an RSA dependency to
+  a deliberately tiny venv.
+- **Deferred:** `id_token_hint` and `login_hint` to skip the account selector;
+  non-function tools (image generation, file search, code interpreter, hosted
+  MCP/connectors) are unsupported by SIWC itself.
