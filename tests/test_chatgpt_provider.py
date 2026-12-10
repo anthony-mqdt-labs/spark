@@ -1210,3 +1210,54 @@ def test_legacy_invalid_host_id_is_replaced_not_reused(fake, store, lock):
     with session_lock(lock):
         saved = load_session(store, spec, "openai")
     assert saved.host_id.startswith("urn:uuid:") and saved.refresh_token
+
+
+# --- live usage line (`spark run`) ---------------------------------------------------
+def test_usage_endpoint_counts_tokens_and_limit_hits(proxy, fake):
+    from spark.shims import provider_proxy as pp
+
+    pp._USAGE.update(requests=0, passthrough=0, input_tokens=0, output_tokens=0, limit_hit_at=None)
+    _call(proxy, "POST", "/v1/chat/completions", SYMBIOTE_REQ)
+    _call(proxy, "POST", "/v1/chat/completions", {**SYMBIOTE_REQ, "stream": True})
+    fake.mode = "limit429"
+    _call(proxy, "POST", "/v1/chat/completions", SYMBIOTE_REQ)
+    status, snap = _call(proxy, "GET", "/spark/usage")
+    assert status == 200
+    assert (snap["requests"], snap["input_tokens"], snap["output_tokens"]) == (3, 24, 4)
+    assert snap["limit_hit_at"] is not None
+    # Only rate-limit-named headers are kept, values length-capped.
+    # Only numeric rate-limit headers are kept; x-codex-turn-state (seen live
+    # on a real 429) is an opaque blob and must not be stored.
+    pp._note_limits(
+        [
+            ("X-Codex-Primary-Used-Percent", "23"),
+            ("x-codex-turn-state", "gAAAAAB-opaque"),
+            ("Set-Cookie", "1"),
+            ("x-ratelimit-x", "9" * 99),
+        ]
+    )
+    assert pp.usage_snapshot()["limits"] == {"x-codex-primary-used-percent": "23"}
+
+
+def test_usage_lines_render_windows_and_fold_restarts():
+    from spark.cli.run import UsageTicker, limit_text
+
+    now = 1_000_000.0
+    snap = {
+        "limits_at": now - 60,
+        "limits": {
+            "x-codex-primary-used-percent": "23.4",
+            "x-codex-primary-window-minutes": "300",
+            "x-codex-primary-reset-after-seconds": "3660",
+            "x-codex-secondary-used-percent": "[red]x",  # junk: never rendered
+        },
+    }
+    assert limit_text(snap, now) == "5h 23% used · resets in 1h00m"
+    assert "not reported" in limit_text({}, now)
+    assert "limit reached 2m ago" in limit_text({"limit_hit_at": now - 120}, now)
+
+    t = UsageTicker()
+    base = dict(passthrough=0, input_tokens=10, output_tokens=5, requests=1)
+    t.fold({**base, "started": 1})
+    assert t.fold({**base, "started": 2})["input_tokens"] == 20  # restart carried
+    assert t.fold({**base, "input_tokens": 11, "started": 2})["input_tokens"] == 21

@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
+import json
+import math
+import threading
+import time
+import urllib.parse
+
 import click
 
 from ..errors import SparkError
@@ -124,8 +131,11 @@ def run_command(model: str, backend_override: str | None, dflash: bool, force: b
 
     label = backend_name + (" · dflash" if dflash else "")
 
+    ticker = UsageTicker()
+
     def _on_ready(info) -> None:
         _print_ready(entry.id, label, info)
+        ticker.follow(info.base_url)
 
     sup = Supervisor(backend, entry, ctx.config, profile, ctx.paths, ctx.secrets, force=force)
     try:
@@ -141,6 +151,8 @@ def run_command(model: str, backend_override: str | None, dflash: bool, force: b
         # handler was installed. Nothing was spawned in that window; say so.
         _print_stopped(entry.id)
         raise
+    finally:
+        ticker.stop()  # leaves the final totals on screen
     # Supervisor.run() terminates every child it spawned in a finally block (and
     # removes the published instance), so a clean return means no spark-owned
     # server process outlives this command — including the Ctrl+C path, which
@@ -175,3 +187,154 @@ def _print_ready(model_id: str, label: str, info) -> None:
     if info.note:
         console.print(f"  [yellow]![/yellow]  [dim]{info.note}[/dim]")
     hint("Ctrl+C", "stop the server")
+
+
+# --- live usage line ------------------------------------------------------------
+# Hosted-provider proxies serve running totals at GET /spark/usage (see
+# shims/provider_proxy.py). Local runtimes answer 404 there, so the line never
+# appears for them. Only numbers parsed from it are rendered: no upstream text
+# reaches the terminal.
+
+_POLL_S = 1.0
+
+
+def _num(v: object) -> float | None:
+    try:
+        x = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _dur(seconds: float) -> str:
+    m = max(0, int(seconds)) // 60
+    d, rem = divmod(m, 1440)
+    h, m = divmod(rem, 60)
+    if d:
+        return f"{d}d{h}h"
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+def _window(lim: dict, slot: str, age_s: float) -> str | None:
+    """One Codex-style window (`x-codex-<slot>-*` headers), if upstream sent it."""
+    pct = _num(lim.get(f"x-codex-{slot}-used-percent"))
+    if pct is None:
+        return None
+    mins = int(_num(lim.get(f"x-codex-{slot}-window-minutes")) or 0)
+    if mins <= 0:
+        name = "5h" if slot == "primary" else "weekly"
+    elif mins % 1440 == 0:
+        name = f"{mins // 1440}d"
+    else:
+        name = f"{mins // 60}h" if mins % 60 == 0 else f"{mins}m"
+    out = f"{name} {pct:.0f}% used"
+    after = _num(lim.get(f"x-codex-{slot}-reset-after-seconds"))
+    at = _num(lim.get(f"x-codex-{slot}-reset-at"))
+    left = after - age_s if after is not None else (at - time.time() if at is not None else None)
+    if left is not None:
+        out += f" · resets in {_dur(left)}"
+    return out
+
+
+def limit_text(snap: dict, now: float) -> str:
+    lim = snap.get("limits") or {}
+    age = now - (_num(snap.get("limits_at")) or now)
+    parts = [w for slot in ("primary", "secondary") if (w := _window(lim, slot, age))]
+    if not parts:
+        for unit in ("tokens", "requests"):
+            left = _num(lim.get(f"x-ratelimit-remaining-{unit}"))
+            cap = _num(lim.get(f"x-ratelimit-limit-{unit}"))
+            if left is not None and cap:
+                parts.append(f"{left:,.0f}/{cap:,.0f} {unit} left")
+    hit = _num(snap.get("limit_hit_at"))
+    if hit is not None and now - hit < 5 * 3600:
+        parts.append(f"[red]limit reached {_dur(now - hit)} ago[/red]")
+    return " · ".join(parts) or "[dim]not reported by upstream[/dim]"
+
+
+def usage_lines(totals: dict, snap: dict, now: float) -> str:
+    reqs = int(totals["requests"])
+    line = (
+        f"  [cyan]→[/cyan]  [bold]Tokens:[/bold]  in [bold]{int(totals['input_tokens']):,}[/bold]"
+        f" · out [bold]{int(totals['output_tokens']):,}[/bold]"
+        f" [dim]· {reqs} request{'s' if reqs != 1 else ''}"
+    )
+    if totals["passthrough"]:
+        line += f" · +{int(totals['passthrough'])} passthrough (tokens not counted)"
+    line += "[/dim]"
+    return line + f"\n  [cyan]→[/cyan]  [bold]Limit:[/bold]   {limit_text(snap, now)}"
+
+
+class UsageTicker:
+    """Polls the proxy once a second and redraws two lines under the banner.
+
+    Totals survive a proxy restart: the proxy's counters reset with it, so the
+    ticker folds the last snapshot of each process (keyed by its ``started``).
+    """
+
+    _KEYS = ("requests", "passthrough", "input_tokens", "output_tokens")
+
+    def __init__(self) -> None:
+        self.started = False
+        self._addr = ""
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._carried = dict.fromkeys(self._KEYS, 0)
+        self._last: dict = {}
+
+    def follow(self, base_url: str) -> None:
+        self._addr = urllib.parse.urlsplit(base_url).netloc  # a restart may move ports
+        if not self.started:
+            self.started = True
+            if console.is_terminal:  # piped output stays line-oriented
+                self._thread = threading.Thread(target=self._loop, daemon=True)
+                self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def fold(self, snap: dict) -> dict:
+        """Totals across proxy processes; returns the running sum."""
+        if self._last and snap.get("started") != self._last.get("started"):
+            for k in self._KEYS:
+                self._carried[k] += int(_num(self._last.get(k)) or 0)
+        self._last = snap
+        return {k: self._carried[k] + int(_num(snap.get(k)) or 0) for k in self._KEYS}
+
+    def _fetch(self) -> tuple[int, dict | None]:
+        conn = http.client.HTTPConnection(self._addr, timeout=2)  # no env proxies
+        try:
+            conn.request("GET", "/spark/usage")
+            resp = conn.getresponse()
+            body = resp.read(64 * 1024)
+            if resp.status != 200:
+                return resp.status, None
+            snap = json.loads(body)
+            return 200, snap if isinstance(snap, dict) else None
+        finally:
+            conn.close()
+
+    def _loop(self) -> None:
+        from rich.live import Live
+
+        live = None
+        try:
+            while not self._stop.is_set():
+                try:
+                    status, snap = self._fetch()
+                except (OSError, http.client.HTTPException, ValueError):
+                    status, snap = 0, None  # restarting: keep the last frame
+                if status == 404 and live is None:
+                    return  # not a provider proxy: no usage to show
+                if snap is not None:
+                    text = usage_lines(self.fold(snap), snap, time.time())
+                    if live is None:
+                        live = Live(text, console=console, auto_refresh=False)
+                        live.start()
+                    live.update(text, refresh=True)
+                self._stop.wait(_POLL_S)
+        finally:
+            if live is not None:
+                live.stop()

@@ -79,6 +79,63 @@ _TLS = ssl.create_default_context()  # system trust store, hostname verification
 #: Process-wide config, set once in :func:`main` before the server starts.
 _CFG: dict = {}
 
+#: Running totals served at ``GET /spark/usage`` for ``spark run``'s live line.
+#: SIWC documents no usage-window API, so ``limits`` holds whatever rate-limit
+#: headers upstream actually sends (names below), and ``limit_hit_at`` marks the
+#: last usage-limit refusal. Counters reset with the process; ``started`` lets
+#: the reader notice a restart.
+_USAGE_LOCK = threading.Lock()
+_USAGE: dict = {
+    "started": time.time(),
+    "requests": 0,
+    "passthrough": 0,  # forwarded verbatim; their tokens are not parsed
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "limits": {},
+    "limits_at": None,
+    "limit_hit_at": None,
+}
+_LIMIT_HEADER_PREFIXES = ("x-codex-", "x-ratelimit-")
+_LIMIT_CODES = frozenset({"subscription_sharing_usage_limit_exceeded", "rate_limit_exceeded"})
+
+
+def _is_number(v: str) -> bool:
+    try:
+        float(v)
+    except ValueError:
+        return False
+    return len(v) <= 64
+
+
+def _note_limits(headers) -> None:
+    """Keep upstream rate-limit headers: name-filtered, numeric values only
+    (``x-codex-turn-state`` is an opaque continuation blob that must never be
+    stored or served), count- and length-capped since upstream is untrusted."""
+    found = {
+        k.lower(): v[:64]
+        for k, v in headers
+        if k.lower().startswith(_LIMIT_HEADER_PREFIXES) and _is_number(v)
+    }
+    if found:
+        with _USAGE_LOCK:
+            _USAGE["limits"] = dict(list(found.items())[:24])
+            _USAGE["limits_at"] = time.time()
+
+
+def _note_usage(usage: dict | None = None, code: object = None) -> None:
+    with _USAGE_LOCK:
+        _USAGE["requests"] += 1
+        if usage:
+            _USAGE["input_tokens"] += int(usage.get("input_tokens") or 0)
+            _USAGE["output_tokens"] += int(usage.get("output_tokens") or 0)
+        if code in _LIMIT_CODES:
+            _USAGE["limit_hit_at"] = time.time()
+
+
+def usage_snapshot() -> dict:
+    with _USAGE_LOCK:
+        return {**_USAGE, "limits": dict(_USAGE["limits"])}
+
 
 def open_upstream(base_url: str, timeout_s: float) -> tuple[http.client.HTTPConnection, str]:
     """A connection to the provider plus its base path. Never follows redirects
@@ -207,6 +264,10 @@ class _Handler(BaseHTTPRequestHandler):
             rec.update(status=200, outcome="health")
             self._json(200, {"status": "ok"})
             return
+        if path == "/spark/usage" and self.command == "GET":
+            rec.update(status=200, outcome="health")  # polled each second; not logged
+            self._json(200, usage_snapshot())
+            return
         if not path.startswith("/v1/") or ".." in urllib.parse.unquote(path).split("/"):
             rec.update(status=404, outcome="path_rejected")
             self._error(404, "only /v1/... is proxied")
@@ -285,6 +346,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._error(502, f"provider unreachable ({type(exc).__name__})")
                 return None
             rec["ttfb_ms"] = round((time.monotonic() - t_send) * 1000, 1)
+            _note_limits(resp.getheaders())
             if resp.status == 401 and attempt == 1 and auth.refreshable:
                 resp.read()
                 conn.close()
@@ -309,6 +371,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         conn, resp = sent_req
         rec["status"] = resp.status
+        # ponytail: passthrough bodies are relayed unparsed, so only counted;
+        # parse the final usage chunk here if API-key providers need token totals.
+        with _USAGE_LOCK:
+            _USAGE["passthrough"] += 1
         sent = 0
         try:
             self.send_response(resp.status)
@@ -365,6 +431,7 @@ class _Handler(BaseHTTPRequestHandler):
                     err = json.loads(raw).get("error") or {}
                 except (ValueError, AttributeError):
                     err = {}
+                _note_usage(code=err.get("code") if isinstance(err, dict) else None)
                 if isinstance(err, dict) and err.get("code"):
                     rec["code"] = err["code"]
                     if err["code"] == "subscription_sharing_unsupported_capability":
@@ -401,6 +468,7 @@ class _Handler(BaseHTTPRequestHandler):
         if col.error is not None:
             status = error_status(col.error)
             rec.update(status=status, outcome="response_failed", code=col.error.get("code"))
+            _note_usage(col.usage, col.error.get("code"))
             if col.error.get("code") == "subscription_sharing_unsupported_capability":
                 _log("error", "translation_gap", param=col.error.get("param"), dropped=dropped)
             self._json(status, {"error": col.error})
@@ -412,10 +480,12 @@ class _Handler(BaseHTTPRequestHandler):
         out = to_chat_completion(
             req["model"], col.text, col.usage, col.finish, rec["request_id"], col.tool_calls
         )
+        _note_usage(col.usage)
         rec.update(
             status=200,
             outcome="ok",
             finish=col.finish,
+            prompt_tokens=out["usage"]["prompt_tokens"],
             completion_tokens=out["usage"]["completion_tokens"],
         )
         self._json(200, out)
@@ -473,6 +543,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._sse_done()
             return
         if col.error is not None:
+            _note_usage(col.usage, col.error.get("code"))
             rec.update(
                 status=error_status(col.error),
                 outcome="response_failed",
@@ -490,8 +561,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._sse(to_chat_chunk(model, rid, {}, col.finish, col.usage))
         self._sse_done()
+        _note_usage(col.usage)
         rec.update(
-            status=200, outcome="ok", finish=col.finish, completion_tokens=col.usage.get("output_tokens")
+            status=200,
+            outcome="ok",
+            finish=col.finish,
+            prompt_tokens=col.usage.get("input_tokens"),
+            completion_tokens=col.usage.get("output_tokens"),
         )
 
     do_GET = _handle
