@@ -336,7 +336,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             done.set()
             usage.end(rid)
-            if cache is not None:
+            if cache is not None and doc is not None:  # GETs never touch the slot
                 cache.on_complete(prefix, self._ok)
 
     def _client_gone(self) -> bool:

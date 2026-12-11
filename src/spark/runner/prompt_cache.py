@@ -14,10 +14,11 @@ the date line" is measurable while the index holds no prompt text.
 Policy:
 * first completed request of an unseen prefix -> save its slot (cap: MAX_FILES,
   least recently used evicted);
-* first request of a prefix this session -> restore the best saved match, if it
-  beats what the slot holds and nothing else is in flight (within a session
-  llama.cpp's own RAM cache handles switching, and a restore would discard the
-  conversation it holds);
+* a large request -> restore the best saved match if it beats what the slot
+  holds and nothing else is in flight. The server has one slot, so a small
+  request (Hermes' title generation right after the first turn) evicts the
+  prefix: the slot then holds nothing worth keeping and the next large request
+  restores again. llama.cpp's RAM cache does not cover this hybrid model;
 * clean stop -> refresh the file of the prefix last served; start -> restore the
   most recently used file.
 Prompts under MIN_CHARS (title generation, probes) are ignored: they are cheap
@@ -37,7 +38,7 @@ from typing import Callable
 
 CHUNK_CHARS = 1024
 MIN_CHARS = 16 * 1024  # ~4K tokens
-MAX_FILES = 4
+MAX_FILES = 8  # ~0.4 GB per 20K-token prompt: ~3.3 GB worst case for agent prompts
 #: Leading chunks two prefixes must share before a saved file is worth restoring.
 MIN_MATCH_CHUNKS = 8
 #: A saved file covering this share of a prefix counts as "already saved".
@@ -98,7 +99,6 @@ class PromptCacheStore:
         self._index_path = directory / f"{stem}.index.json"
         self._entries: list[dict] = self._load()
         self._current: list[str] | None = None  # prefix the slot holds
-        self._seen: set[str] = set()  # files restored or saved this session
 
     # -- index -------------------------------------------------------------------
     def _load(self) -> list[dict]:
@@ -143,7 +143,6 @@ class PromptCacheStore:
             return False
         entry["used"] = time.time()
         self._current = entry["chunks"]
-        self._seen.add(entry["file"])
         self._store()
         self._log.info(
             "prompt_cache",
@@ -176,7 +175,6 @@ class PromptCacheStore:
             entry = {"file": name}
             self._entries.append(entry)
         entry.update(chunks=fp, used=time.time(), tokens=out.get("n_saved"))
-        self._seen.add(name)
         for old in sorted(self._entries, key=lambda e: e.get("used", 0))[:-MAX_FILES]:
             (self._dir / old["file"]).unlink(missing_ok=True)
             self._entries.remove(old)
@@ -202,9 +200,15 @@ class PromptCacheStore:
             return None
         with self._lock:
             best, n = self._best(fp)
+            self._log.info(
+                "prompt_cache",
+                "prompt_cache_match",
+                chunks=len(fp),
+                best_shared=n,
+                slot_shared=shared(fp, self._current),
+            )
             if (
                 best is not None
-                and best["file"] not in self._seen
                 and n >= MIN_MATCH_CHUNKS
                 and n > shared(fp, self._current)
                 and self._inflight() <= 1
@@ -213,7 +217,12 @@ class PromptCacheStore:
         return fp
 
     def on_complete(self, fp: list[str] | None, ok: bool) -> None:
-        if fp is None or not ok:
+        if fp is None:
+            if ok:  # a small prompt now fills the single slot: the prefix is gone
+                with self._lock:
+                    self._current = None
+            return
+        if not ok:
             return
         with self._lock:
             self._current = fp

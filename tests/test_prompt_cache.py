@@ -128,7 +128,20 @@ def test_stop_after_small_prompt_keeps_the_large_prefix(env):
     _serve(s, env, _doc(system="Generate a title."), tokens=272)  # ignored: small
     s.on_stop()  # the slot holds the 272-token title prompt now
     assert _bins(env) == before
-    assert "prompt_cache_not_saved" in env.log.lines
+    assert [a for a, _ in env.slot.calls] == ["save"]  # only the first prefix
+
+
+def test_small_prompt_evicts_prefix_so_next_chat_restores(env):
+    # Hermes: first turn (20K) -> title generation (265) -> new chat (20K).
+    s = env.store()
+    _serve(s, env, _doc())
+    _serve(s, env, _doc(system="Generate a title."), tokens=272)
+    env.slot.calls.clear()
+    _serve(s, env, _doc(user="new chat"))
+    assert [a for a, _ in env.slot.calls] == ["restore"]
+    env.slot.calls.clear()
+    _serve(s, env, _doc(user="next turn"))  # slot still holds it: no restore
+    assert env.slot.calls == []
 
 
 def test_start_restores_most_recent_and_bad_file_is_discarded(env):
