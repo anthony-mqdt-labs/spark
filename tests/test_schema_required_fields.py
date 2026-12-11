@@ -22,6 +22,10 @@ _REQUIRED = [
     ("general", "preference"),
     ("probe", "max_age_s"),
     ("supervisor", "health_probe_timeout_s"),
+    ("supervisor", "memory_guard"),
+    ("supervisor", "memory_guard_max_wired_gib"),
+    ("supervisor", "memory_guard_min_free_pct"),
+    ("supervisor", "memory_guard_poll_s"),
     ("research", "flag_probe_timeout_s"),
 ]
 

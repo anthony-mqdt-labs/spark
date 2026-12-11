@@ -447,7 +447,8 @@ error, which also blunts config-injection).
 
 **Behavior knobs that live in TOML, not Python:** `probe.max_age_s` (host-probe
 cache TTL); `supervisor.health_probe_timeout_s`, `instance_heartbeat_s`,
-`rss_sample_ticks`, `server_log_roll_mib`; `research.flag_probe_timeout_s`.
+`rss_sample_ticks`, `server_log_roll_mib`, `memory_guard`, `memory_guard_max_wired_gib`,
+`memory_guard_min_free_pct`, `memory_guard_poll_s`; `research.flag_probe_timeout_s`.
 Launch flags, ports, quant multipliers and these policy values all live in
 `config/`; a Python literal default for them is a bug.
 
@@ -862,6 +863,9 @@ belong in `config/runtimes/*.toml`, never in `src/`.
 On a 16 GB unified-memory box, optimism causes OOM/swap. Preflight refuses launches
 that exceed the usable-memory budget (override `--force`) and refuses downloads
 that would cross the disk floor. These are conservative on purpose.
+A registry entry's measured `resident_bytes` replaces the weights-based estimate:
+SSD-streamed models (lazy PLE, CPU-side MoE experts) keep far less resident than
+their size on disk, and only a measurement says how much.
 
 ### D9. launch_overrides are appended as flags
 Discovered during Phase 3 verification: the research agent returns overrides like
@@ -994,6 +998,20 @@ exposed process.
 The ID token's signature is not verified. OIDC Core §3.1.3.7(6) allows TLS
 validation in place of the signature for a token taken directly from the token
 endpoint, and verifying it would mean adding an RSA dependency.
+
+### D21. A runtime memory guard, because the launch gate cannot see wired memory
+On 2026-12-11 a llama.cpp load wired ~10 GiB of Metal memory on this 16 GB M2,
+and the kernel panicked (`watchdogd` starved). That was a reboot, not a crashed
+server, so the D8 launch check was not enough. A daemon thread (`runner/memguard.py`)
+watches from spawn to shutdown. It reads `vm.page_wired_count` and
+`kern.memorystatus_level` through `sysctlbyname`, with no fork per sample. It
+SIGKILLs the child when wired memory goes above `memory_guard_max_wired_gib` or
+free memory falls below `memory_guard_min_free_pct`. A guard kill raises
+`MemoryGuardError` (`RUN_MEM_GUARD`) and is never restarted, since the same load
+would hit the same limit. The test suite stubs the guard (`conftest.py`) so live
+memory pressure on the dev machine cannot fail unrelated tests. Guard tests opt in
+with `@pytest.mark.real_memory_guard`. Bug record:
+`../bugs/protists-cross-metal-wired-panic-001.md`.
 
 ---
 

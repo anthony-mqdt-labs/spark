@@ -42,6 +42,7 @@ packages = ["src/spark"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["real_memory_guard: run the real MemoryGuard instead of the inert conftest stub"]
 
 [tool.uv]
 package = true

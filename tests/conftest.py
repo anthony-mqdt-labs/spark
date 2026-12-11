@@ -60,3 +60,28 @@ def _isolate_secret_registry():
         redaction.reset_secret_values()
         for value in previous:
             redaction.register_secret_value(value)
+
+
+class _InertGuard:
+    """Stand-in for MemoryGuard: no thread, never trips."""
+
+    tripped = None
+    peak_wired_bytes = 0
+
+    def __init__(self, *_a, **_kw):
+        pass
+
+    def start(self):
+        return self
+
+    def stop(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _isolate_memory_guard(request, monkeypatch):
+    """Supervisor tests must not read (or be killed by) this machine's live
+    memory pressure. Tests of the guard itself opt out with
+    ``@pytest.mark.real_memory_guard`` and inject their own reader."""
+    if request.node.get_closest_marker("real_memory_guard") is None:
+        monkeypatch.setattr("spark.runner.supervisor.MemoryGuard", _InertGuard)

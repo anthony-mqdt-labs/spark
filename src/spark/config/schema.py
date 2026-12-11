@@ -322,6 +322,13 @@ class SupervisorPolicy(_Strict):
     # alone cannot tell "serving" from "merely breathing". A warmup generation
     # is the only honest readiness signal for them.
     verify_generation: bool = True
+    # Memory guard (runner/memguard.py): SIGKILL the child when system wired
+    # memory or free percentage crosses these lines, during load and serving.
+    # Wired (GPU) memory cannot be paged; exhausting it panics the kernel.
+    memory_guard: bool = Field(...)
+    memory_guard_max_wired_gib: float = Field(..., gt=0)
+    memory_guard_min_free_pct: int = Field(..., ge=0, le=100)
+    memory_guard_poll_s: float = Field(..., gt=0)
 
 
 class ResearchProviderDef(_Strict):
@@ -400,6 +407,10 @@ class ModelEntry(_Strict):
     params_billions: float | None = None
     size_bytes: int | None = None
     context_length: int | None = None
+    # Measured peak footprint (bytes). When set, the memory gate uses it instead
+    # of the weights-based estimate: mmap'd/SSD-streamed models (MoE expert or
+    # PLE offload) keep far less resident than their on-disk size.
+    resident_bytes: int | None = Field(None, gt=0)
     # Per-model launch overrides merged onto the runtime's args at spawn.
     launch_overrides: dict[str, str] = Field(default_factory=dict)
     # Research provenance.

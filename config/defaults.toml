@@ -54,6 +54,14 @@ shutdown_grace_s = 10.0
 # from "merely breathing" — a dead generator thread would otherwise be reported
 # ready forever, with every request hanging.
 verify_generation = true
+# Memory guard: kill the child the moment system-wide wired memory (Metal
+# buffers, unpageable) exceeds this or free memory drops below this percent.
+# 2026-12-11: ~10 GiB wired on this 16 GB M2 starved watchdogd -> kernel panic.
+# Polls kernel counters via sysctl (no fork), from spawn through shutdown.
+memory_guard = true
+memory_guard_max_wired_gib = 10.0
+memory_guard_min_free_pct = 15
+memory_guard_poll_s = 0.5
 # Health probe socket timeout; distinct from the interval between probes.
 health_probe_timeout_s = 3.0
 # Published endpoint records are heartbeat-updated this often.

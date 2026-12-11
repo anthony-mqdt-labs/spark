@@ -184,6 +184,12 @@ class InsufficientMemoryError(ResourceError):
     code = "RUN_OOM_RISK"
 
 
+class MemoryGuardError(ResourceError):
+    """The memory guard killed the server; restarting would hit the same wall."""
+
+    code = "RUN_MEM_GUARD"
+
+
 class InsufficientDiskError(ResourceError):
     code = "RUN_DISK"
 

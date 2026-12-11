@@ -28,6 +28,7 @@ from pathlib import Path
 from types import FrameType
 
 from ..budget import check_disk, check_memory, hydrate_budget_metadata
+from .memguard import GIB, GuardTrip, MemoryGuard
 from ..catalog import InstancePublisher, read_instances, safe_write_catalog
 from ..config.paths import SparkPaths
 from ..config.schema import ModelEntry, SparkConfig, id_file_stem
@@ -35,6 +36,7 @@ from ..errors import (
     HealthCheckError,
     InsufficientDiskError,
     InsufficientMemoryError,
+    MemoryGuardError,
     LaunchError,
     ModelNotFoundError,
     PortInUseError,
@@ -124,6 +126,9 @@ class Supervisor:
         self._reserved_sock: socket.socket | None = None
         self._port: int | None = None
         self._peak_rss = 0
+        self._guard: MemoryGuard | None = None
+        self._guard_trip: GuardTrip | None = None
+        self._peak_wired = 0
         self._publisher: InstancePublisher | None = None
         # Rotating-credential broker (spec 0005): owns the refresh token in this
         # process; each spawned child gets a fresh socketpair end for access tokens.
@@ -562,6 +567,7 @@ class Supervisor:
             self._proc = subprocess.Popen(
                 cmd, env=env, stdout=write_fd, stderr=write_fd, pass_fds=pass_fds
             )
+            self._start_guard()
         except FileNotFoundError as exc:
             raise LaunchError(
                 f"Runtime binary not found: {cmd[0]}",
@@ -597,7 +603,58 @@ class Supervisor:
         self._log_pump = self._server_log
         return fh
 
+    def _start_guard(self) -> None:
+        policy = self.config.supervisor
+        if not policy.memory_guard or self._proc is None:
+            return
+        self._guard = MemoryGuard(
+            self._proc,
+            max_wired_bytes=int(policy.memory_guard_max_wired_gib * GIB),
+            min_free_pct=policy.memory_guard_min_free_pct,
+            poll_s=policy.memory_guard_poll_s,
+            log=self.log,
+        ).start()
+
+    def _stop_guard(self) -> None:
+        guard, self._guard = self._guard, None
+        if guard is None:
+            return
+        guard.stop()
+        self._peak_wired = max(self._peak_wired, guard.peak_wired_bytes)
+        if guard.tripped is not None:
+            self._guard_trip = guard.tripped
+
+    def _raise_if_guard_tripped(self, cause: Exception | None = None) -> None:
+        """A guard kill is terminal: a restart would load into the same wall."""
+        self._stop_guard()
+        trip = self._guard_trip
+        if trip is None:
+            return
+        policy = self.config.supervisor
+        what = (
+            f"wired memory {trip.wired_bytes / GIB:.1f} GiB > {policy.memory_guard_max_wired_gib:g} GiB"
+            if trip.reason == "wired"
+            else f"free memory {trip.free_pct}% < {policy.memory_guard_min_free_pct}%"
+        )
+        raise MemoryGuardError(
+            f"Memory guard killed '{self.entry.id}': {what}.",
+            remediation=[
+                "Close other memory-heavy apps/servers (VMs, other model servers), then retry.",
+                "Lower GPU residency in the entry's launch_overrides (e.g. llama.cpp "
+                "--n-cpu-moe / -ngl), or shrink context.",
+                "Thresholds: supervisor.memory_guard_* in ~/.config/spark/config.toml "
+                "(raising them risks a kernel panic on unified-memory Macs).",
+            ],
+            context={
+                "reason": trip.reason,
+                "wired_gib": round(trip.wired_bytes / GIB, 2),
+                "free_pct": trip.free_pct,
+            },
+            cause=cause,
+        )
+
     def _terminate(self) -> None:
+        self._stop_guard()
         if not self._proc or self._proc.poll() is not None:
             return
         grace = self.config.supervisor.shutdown_grace_s
@@ -820,6 +877,7 @@ class Supervisor:
                 self._verify_generation(host, port)
             except (LaunchError, HealthCheckError) as exc:
                 self._terminate()
+                self._raise_if_guard_tripped(exc)
                 scheduled = self._schedule_restart(attempt, backoff, policy, reason=exc.code)
                 if scheduled is not None:
                     attempt, backoff = scheduled
@@ -853,6 +911,9 @@ class Supervisor:
                 return LaunchResult(base, self.backend.name, port, restarts)
 
             # Unexpected exit.
+            if self._proc is not None:
+                self._proc.wait()  # reap: the guard may have just SIGKILLed it
+            self._raise_if_guard_tripped()
             code = self._proc.returncode if self._proc else None
             uptime = time.monotonic() - ready_at
             self.log.error(
@@ -896,6 +957,7 @@ class Supervisor:
             graceful=graceful,
             wall_time_s=round(time.time() - started_at, 2),
             peak_rss_bytes=self._peak_rss,
+            peak_wired_bytes=self._peak_wired,
             restarts=restarts,
             port=port,
             model=self.entry.id,

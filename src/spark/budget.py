@@ -59,7 +59,10 @@ def hydrate_budget_metadata(
 def estimate_footprint_bytes(entry: ModelEntry, policy: MemoryPolicy) -> int | None:
     """Rough resident footprint = weights * overhead.
 
-    Prefer a quant-aware parameter estimate; fall back to on-disk size."""
+    A measured ``resident_bytes`` wins (it already includes KV and runtime
+    overhead); else a quant-aware parameter estimate; else on-disk size."""
+    if entry.resident_bytes:
+        return entry.resident_bytes
     if entry.params_billions and entry.quant:
         bpp = policy.bytes_per_param.get(entry.quant.lower())
         if bpp:
