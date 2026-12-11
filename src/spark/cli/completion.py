@@ -91,6 +91,7 @@ _spark() {
       'doctor:Probe host capabilities and runtimes'
       'list:List what this host can serve'
       'catalog:Print the live model catalog'
+      'stop:Stop a running spark server (or all)'
       'forget:Remove a model from the registry'
       'secret:Manage secrets (macOS Keychain)'
       'login:Sign in with ChatGPT for a plan provider'

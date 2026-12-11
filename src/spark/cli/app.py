@@ -29,6 +29,7 @@ from .render import console, render_error
 from .research import research_command
 from .run import run_command
 from .secret import secret_group
+from .stop import stop_command
 
 
 class SparkGroup(click.Group):
@@ -277,6 +278,7 @@ cli.add_command(research_command)
 cli.add_command(doctor_command)
 cli.add_command(list_command)
 cli.add_command(catalog_command)
+cli.add_command(stop_command)
 cli.add_command(forget_command)
 cli.add_command(adopt_command)
 cli.add_command(secret_group)
