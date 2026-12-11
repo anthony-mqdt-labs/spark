@@ -329,6 +329,10 @@ class SupervisorPolicy(_Strict):
     memory_guard_max_wired_gib: float = Field(..., gt=0)
     memory_guard_min_free_pct: int = Field(..., ge=0, le=100)
     memory_guard_poll_s: float = Field(..., gt=0)
+    # Usage tap (runner/usage_tap.py): spark binds the published port of local
+    # OpenAI-compatible runtimes and relays to them, counting tokens, prompt-cache
+    # hits and context use for `spark run` and GET /spark/usage.
+    usage_tap: bool = True
 
 
 class ResearchProviderDef(_Strict):

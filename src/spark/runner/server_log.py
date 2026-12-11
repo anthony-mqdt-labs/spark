@@ -31,6 +31,8 @@ class ServerLog:
         self._fh: TextIO | None = None
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
+        #: Called with each complete child line (scrubbed); exceptions are swallowed.
+        self.on_line = None
 
     @property
     def path(self) -> Path:
@@ -123,6 +125,7 @@ class ServerLog:
                 while b"\n" in pending:
                     line, pending = pending.split(b"\n", 1)
                     self._write(line + b"\n")
+                    self._notify(line)
                 if len(pending) >= _MAX_PENDING_BYTES:
                     # No newline for a long time: flush safely and start fresh.
                     # Never drop the file or kill the pump over a chatty child.
@@ -137,6 +140,15 @@ class ServerLog:
                 os.close(read_fd)
             except OSError:
                 pass
+
+    def _notify(self, raw: bytes) -> None:
+        hook = self.on_line
+        if hook is None:
+            return
+        try:
+            hook(scrub_string(raw.decode("utf-8", errors="replace")))
+        except Exception:  # noqa: BLE001 - a parser bug must never stop the pump
+            pass
 
     def _write(self, raw: bytes) -> None:
         text = scrub_string(raw.decode("utf-8", errors="replace"))

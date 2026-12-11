@@ -189,11 +189,13 @@ def _print_ready(model_id: str, label: str, info) -> None:
     hint("Ctrl+C", "stop the server")
 
 
-# --- live usage line ------------------------------------------------------------
-# Hosted-provider proxies serve running totals at GET /spark/usage (see
-# shims/provider_proxy.py). Local runtimes answer 404 there, so the line never
-# appears for them. Only numbers parsed from it are rendered: no upstream text
-# reaches the terminal.
+# --- live usage lines -----------------------------------------------------------
+# Every spark proxy serves running totals at GET /spark/usage (shims/usage.py):
+# the hosted-provider proxy, the mlx_lm filter proxy, and the supervisor's usage
+# tap in front of local runtimes. A server that answers 404 there (attach-mode
+# daemons, usage_tap = false) gets no lines. Local servers show prompt-cache
+# reuse and context use; hosted ones show plan limits. Only numbers parsed from
+# the snapshot are rendered: no upstream text reaches the terminal.
 
 _POLL_S = 1.0
 
@@ -252,27 +254,101 @@ def limit_text(snap: dict, now: float) -> str:
     return " · ".join(parts) or "[dim]not reported by upstream[/dim]"
 
 
+def _pct(part: float, whole: float) -> str:
+    return f"{100 * part / whole:.0f}%" if whole else "–"
+
+
+def cache_text(totals: dict) -> str:
+    basis = totals["cache_basis_tokens"]
+    if not basis:
+        return "[dim]not reported by this runtime yet[/dim]"
+    cached = totals["cached_tokens"]
+    return f"[bold]{_pct(cached, basis)}[/bold] of prompt tokens reused [dim]({cached:,} / {basis:,})[/dim]"
+
+
+def context_text(snap: dict) -> str:
+    last = snap.get("last") if isinstance(snap.get("last"), dict) else None
+    ctx = _num(snap.get("context_tokens"))
+    if last is None:
+        return "[dim]no request yet[/dim]"
+    used = int(_num(last.get("input")) or 0) + int(_num(last.get("output")) or 0)
+    if not ctx:
+        return f"last request {used:,} tokens"
+    pct = 100 * used / ctx
+    color = "red" if pct >= 90 else "yellow" if pct >= 75 else "bold"
+    return f"last request [{color}]{used:,} / {int(ctx):,} ({pct:.0f}%)[/{color}]"
+
+
+def _clock(seconds: float) -> str:
+    s = max(0, int(seconds))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    return f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+def now_text(snap: dict) -> str:
+    """What the server is doing this second: idle, or N requests in flight with
+    the runtime's prompt progress (llama.cpp reports it every 2K tokens)."""
+    live = [r for r in snap.get("inflight") or [] if isinstance(r, dict)]
+    if not live:
+        return "[dim]idle[/dim]"
+    oldest = max(_num(r.get("age_s")) or 0 for r in live)
+    head = f"[bold]{len(live)} in flight[/bold] · {_clock(oldest)}"
+    p = snap.get("progress") if isinstance(snap.get("progress"), dict) else {}
+    done, total, rate = _num(p.get("done")), _num(p.get("total")), _num(p.get("rate"))
+    if done is not None and total and done < total:
+        part = f"reading prompt {int(done):,} / {int(total):,} ({100 * done / total:.0f}%)"
+        if rate:
+            part += f" · ~{_clock((total - done) / rate)} left"
+        return f"{head} · [yellow]{part}[/yellow]"
+    if done is not None:
+        return f"{head} · generating"
+    return f"{head} · working"
+
+
 def usage_lines(totals: dict, snap: dict, now: float) -> str:
-    reqs = int(totals["requests"])
+    reqs = totals["requests"]
     line = (
-        f"  [cyan]→[/cyan]  [bold]Tokens:[/bold]  in [bold]{int(totals['input_tokens']):,}[/bold]"
-        f" · out [bold]{int(totals['output_tokens']):,}[/bold]"
+        f"  [cyan]→[/cyan]  [bold]Now:[/bold]     {now_text(snap)}\n"
+        f"  [cyan]→[/cyan]  [bold]Tokens:[/bold]  in [bold]{totals['input_tokens']:,}[/bold]"
+        f" · out [bold]{totals['output_tokens']:,}[/bold]"
         f" [dim]· {reqs} request{'s' if reqs != 1 else ''}"
     )
-    if totals["passthrough"]:
-        line += f" · +{int(totals['passthrough'])} passthrough (tokens not counted)"
+    if totals["errors"]:
+        line += f" · {totals['errors']} failed"
+    if totals["cancelled"]:
+        line += f" · {totals['cancelled']} cancelled by client"
+    if totals["uncounted"]:
+        line += f" · {totals['uncounted']} without usage (not counted)"
     line += "[/dim]"
+    if snap.get("kind") == "local":
+        return (
+            line
+            + f"\n  [cyan]→[/cyan]  [bold]Cache:[/bold]   {cache_text(totals)}"
+            + f"\n  [cyan]→[/cyan]  [bold]Context:[/bold] {context_text(snap)}"
+        )
     return line + f"\n  [cyan]→[/cyan]  [bold]Limit:[/bold]   {limit_text(snap, now)}"
 
 
 class UsageTicker:
-    """Polls the proxy once a second and redraws two lines under the banner.
+    """Polls the proxy once a second and redraws the usage lines under the banner.
 
     Totals survive a proxy restart: the proxy's counters reset with it, so the
     ticker folds the last snapshot of each process (keyed by its ``started``).
     """
 
-    _KEYS = ("requests", "passthrough", "input_tokens", "output_tokens")
+    _KEYS = (
+        "requests",
+        "errors",
+        "cancelled",
+        "uncounted",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "cache_basis_tokens",
+    )
 
     def __init__(self) -> None:
         self.started = False

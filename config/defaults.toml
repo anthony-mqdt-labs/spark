@@ -62,6 +62,11 @@ memory_guard = true
 memory_guard_max_wired_gib = 10.0
 memory_guard_min_free_pct = 15
 memory_guard_poll_s = 0.5
+# Usage tap: spark owns the published port of local OpenAI-compatible runtimes
+# and relays to them on a private loopback port, counting tokens, prompt-cache
+# reuse and context use (shown under `spark run`, served at GET /spark/usage).
+# Hosted providers count in their own proxy; attach-mode daemons are not tapped.
+usage_tap = true
 # Health probe socket timeout; distinct from the interval between probes.
 health_probe_timeout_s = 3.0
 # Published endpoint records are heartbeat-updated this often.

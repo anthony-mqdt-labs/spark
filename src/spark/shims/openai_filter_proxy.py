@@ -40,6 +40,7 @@ import contextlib
 import http.client
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -48,6 +49,8 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from spark.shims import effort, usage
 
 # Formats mlx_lm.server can plausibly serve (mirrors backend selection).
 SERVABLE_FORMATS = ("mlx", "any", "")
@@ -241,14 +244,45 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _with_effort(doc: dict, level: str, fwd: dict) -> bytes:
+        doc["reasoning_effort"] = level
+        body = json.dumps(doc).encode()
+        fwd["Content-Length"] = str(len(body))
+        return body
+
+    def _relay_buffered(self, resp, raw: bytes) -> None:
+        """Send a reply whose body was already read (to inspect it) unchanged."""
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() not in _HOP_HEADERS and k.lower() != "content-length":
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _handle(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
-        is_models = _is_models_request(self)
+        if path == "/spark/usage" and self.command == "GET":
+            self._send_json(200, usage.BOOK.snapshot())
+            return
+        # The supervisor's in-process usage tap reuses this handler with the
+        # roster filter off: there, /v1/models is the runtime's own answer.
+        is_models = _is_models_request(self) and _STATE.get("filter_models", True)
         if is_models and _STATE.get("upstream_ready"):
             self._send_json(200, models_payload())
             return
         if is_models:
             self._send_json(503, {"error": "backend not ready"})
+            return
+        # The usage tap binds the published port before the model is loaded.
+        # Hold requests until the supervisor says the runtime is ready instead
+        # of relaying the runtime's "loading" 503 (clients count that as failed).
+        gate = _STATE.get("ready_gate")
+        if gate is not None and not gate.wait(_STATE.get("ready_wait_s", 300.0)):
+            self._send_json(
+                503, {"error": {"message": "model is still loading", "type": "unavailable"}}
+            )
             return
         # Passthrough: same method/path/body, hop headers stripped.
         raw_len = self.headers.get("Content-Length") or "0"
@@ -265,6 +299,7 @@ class _Handler(BaseHTTPRequestHandler):
         # A published alias is a real API id for clients, but the backend needs
         # the path/repo it resolved at launch. Rewrite only the `model` field of
         # JSON bodies; every other byte of the request passes through untouched.
+        doc = None
         if body and self.command == "POST" and path.startswith("/v1/"):
             id_map = _STATE.get("id_map") or {}
             try:
@@ -277,16 +312,93 @@ class _Handler(BaseHTTPRequestHandler):
                     doc["model"] = actual
                     body = json.dumps(doc).encode()
                     fwd["Content-Length"] = str(len(body))
+        # reasoning_effort: a level this model refused before is stepped down
+        # up front (see shims/effort.py); a first refusal is retried once below.
+        efforts = _STATE.setdefault("effort_map", {})
+        asked = doc.get("reasoning_effort") if isinstance(doc, dict) else None
+        ekey = (doc.get("model"), asked) if isinstance(asked, str) else None
+        if ekey in efforts:
+            body = self._with_effort(doc, efforts[ekey], fwd)
+        # A client that hangs up must cancel the generation: llama.cpp aborts a
+        # task when its socket closes, but this relay's upstream socket stays
+        # open, and during a long prefill there is nothing to write that would
+        # reveal the hang-up. A watcher closes the upstream side instead.
+        hung_up, done = threading.Event(), threading.Event()
+        self._live_conn = None
+        threading.Thread(target=self._watch_client, args=(done, hung_up), daemon=True).start()
+        rid = usage.begin(self.headers, path) if self.command == "POST" else None
+        # Saved prompt caches (runner/prompt_cache.py), when the supervisor set one up.
+        cache = _STATE.get("prompt_cache")
+        prefix = cache.on_request(doc) if cache is not None and doc is not None else None
+        self._ok = False
+        try:
+            self._relay(path, body, fwd, doc, asked, ekey, efforts, hung_up)
+        finally:
+            done.set()
+            usage.end(rid)
+            if cache is not None:
+                cache.on_complete(prefix, self._ok)
+
+    def _client_gone(self) -> bool:
+        """The client closed its end (readable with no bytes), or the socket is dead."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _watch_client(self, done: threading.Event, hung_up: threading.Event) -> None:
+        while not done.wait(0.25):
+            if self._client_gone():
+                hung_up.set()
+                live = self._live_conn
+                if live is not None and live.sock is not None:
+                    with contextlib.suppress(OSError):
+                        live.sock.shutdown(socket.SHUT_RDWR)  # upstream sees the hang-up
+                return
+
+    def _open(self, body: bytes | None, fwd: dict):
+        conn = _upstream(_STATE["upstream"])
+        self._live_conn = conn
+        conn.request(self.command, self.path, body=body, headers=fwd)
+        return conn, conn.getresponse()
+
+    def _record(self, path: str, status: int, found: dict | None, hung_up) -> None:
+        # Usage means the generation finished, even if the client left after it.
+        if found is None and hung_up.is_set():
+            status = usage.CANCELLED
+        self._ok = 200 <= status < 300 and found is not None
+        usage.record_reply(self.headers, path, status, found)
+
+    def _relay(self, path, body, fwd, doc, asked, ekey, efforts, hung_up) -> None:
         conn = None
         try:
-            conn = _upstream(_STATE["upstream"])
-            conn.request(self.command, self.path, body=body, headers=fwd)
-            resp = conn.getresponse()
+            conn, resp = self._open(body, fwd)
+            if resp.status == 400 and ekey is not None and ekey not in efforts:
+                raw = resp.read(64 * 1024)
+                step = effort.from_refusal(raw)
+                if step is None or step[0] != asked:
+                    self._relay_buffered(resp, raw)
+                    conn.close()
+                    self._record(path, resp.status, None, hung_up)
+                    return
+                efforts[ekey] = step[1]
+                notify = _STATE.get("on_event")
+                if notify is not None:
+                    notify("reasoning_effort_stepped_down", requested=asked, sent=step[1])
+                conn.close()
+                conn, resp = self._open(self._with_effort(doc, step[1], fwd), fwd)
         except (OSError, http.client.HTTPException) as exc:
             if conn is not None:
                 conn.close()
+            if hung_up.is_set():  # our own shutdown after the client left
+                if self.command == "POST":
+                    self._record(path, usage.CANCELLED, None, hung_up)
+                return
             self._send_json(502, {"error": f"backend unreachable: {exc}"})
             return
+        # Only POSTs are generations; GET polls (models, health) are not counted.
+        scan = usage.Scanner(resp.getheader("Content-Type")) if self.command == "POST" else None
         try:
             self.send_response(resp.status)
             for k, v in resp.getheaders():
@@ -296,14 +408,20 @@ class _Handler(BaseHTTPRequestHandler):
             # Stream, never buffer: `stream: true` completions are SSE, and a
             # buffered proxy turns time-to-first-token into total time. The
             # response is close-delimited (HTTP/1.0 handler) unless upstream
-            # sent a Content-Length, which is forwarded as-is.
+            # sent a Content-Length, which is forwarded as-is. The scanner reads
+            # each chunk only after it has been written to the client.
             while chunk := resp.read1(64 * 1024):
                 self.wfile.write(chunk)
                 self.wfile.flush()
+                if scan is not None:
+                    scan.feed(chunk)
         except (OSError, http.client.HTTPException):
-            pass  # client went away, or upstream died mid-body
+            if self._client_gone():
+                hung_up.set()  # client went away (else upstream died mid-body)
         finally:
             conn.close()
+            if scan is not None:
+                self._record(path, resp.status, scan.finish(), hung_up)
 
     do_GET = _handle
     do_POST = _handle

@@ -51,12 +51,17 @@ from ..secrets.store import SecretStore
 from ..telemetry import get_telemetry
 from .ports import (  # re-export for existing importers
     _pick_port,
+    free_loopback_port,
     _port_free as _port_free,
     reserve_port,
 )
 
 __all__ = ["Supervisor", "LaunchResult", "ReadyInfo", "_pick_port", "_port_free", "reserve_port"]
 from .server_log import ServerLog
+from ..shims import openai_filter_proxy as _fp
+from ..shims import usage
+from .prompt_cache import PromptCacheStore
+from .usage_tap import UsageTap
 
 #: Types ``signal.signal`` accepts as a handler (or disposition).
 SignalHandler = Callable[[int, FrameType | None], object] | int | None
@@ -133,6 +138,8 @@ class Supervisor:
         # Rotating-credential broker (spec 0005): owns the refresh token in this
         # process; each spawned child gets a fresh socketpair end for access tokens.
         self._broker = None
+        self._tap: UsageTap | None = None
+        self._prompt_cache: PromptCacheStore | None = None
         self._prev_signals: dict[int, SignalHandler] = {}
         # Child stdout/stderr are redirected here (not the terminal) to keep the
         # CLI output clean; tailed on failure so the reason still surfaces.
@@ -724,6 +731,9 @@ class Supervisor:
             if self._broker is not None:
                 self._broker.close()
                 self._broker = None
+            if self._tap is not None:
+                self._tap.stop()
+                self._tap = None
             self._restore_signals()
             # Whatever happened — clean stop, crash, exhausted recovery, or an
             # error before launch — a published instance must not outlive the
@@ -746,6 +756,78 @@ class Supervisor:
             # Also drains any pump started outside _spawn (e.g. in tests) and
             # releases the ServerLog's own handle. Idempotent.
             self._server_log.close()
+
+    def _open_prompt_cache(self, run_port: int) -> None:
+        """Per-prefix saved prompt caches; needs the tap, which sees the prompts."""
+        directory = self.backend.prompt_cache_dir(self.entry)
+        if directory is None:
+            return
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)  # files hold state derived from users' prompts
+        except OSError as exc:
+            self.log.warn("supervisor", "prompt_cache_unavailable", error=repr(exc))
+            return
+        self._prompt_cache = PromptCacheStore(
+            directory,
+            id_file_stem(self.entry.id),
+            lambda action, name: self.backend.slot_io("127.0.0.1", run_port, action, name),
+            self.log,
+            lambda: len(usage.BOOK.snapshot()["inflight"]),
+        )
+        _fp._STATE["prompt_cache"] = self._prompt_cache
+
+    def _prompt_cache_hook(self, hook: str) -> None:
+        """A cache failure costs speed, never the run."""
+        if self._prompt_cache is None:
+            return
+        try:
+            getattr(self._prompt_cache, hook)()
+        except Exception as exc:  # noqa: BLE001 - never block start or stop on a cache
+            self.log.warn("supervisor", "prompt_cache_failed", hook=hook, error=repr(exc))
+
+    def _wants_tap(self) -> bool:
+        """Local OpenAI-compatible runtimes spark spawns itself. Hosted providers
+        count in their own proxy; a child that adopts spark's reserved port (the
+        mlx_lm filter proxy) counts in-process; attach-mode daemons are not ours."""
+        server = self.backend.rt.server
+        return (
+            self.config.supervisor.usage_tap
+            and self.backend.openai_compatible
+            and not self.backend.attach_if_running
+            and not self.backend.accepts_reserved_fd
+            and not server.provider_base_url
+            and not server.relay_base_url
+        )
+
+    def _start_tap(self, host: str, port: int, run_port: int) -> None:
+        try:
+            self._tap = UsageTap(
+                host,
+                port,
+                run_port,
+                context_tokens=self.entry.context_length or None,
+                log=self.log,
+                ready_wait_s=self.backend.ready_timeout_s(),
+            )
+        except OSError as exc:
+            raise LaunchError(
+                f"Port {port} was taken before spark could bind it.",
+                remediation=[
+                    "Retry `spark run`; another process took the port in the meantime.",
+                    f"Find the holder: lsof -nP -iTCP:{port} -sTCP:LISTEN",
+                ],
+                context={"port": port},
+            ) from exc
+        self.log.info("supervisor", "usage_tap_started", port=port, upstream_port=run_port)
+
+        def _progress(line: str) -> None:
+            found = self.backend.parse_progress(line)
+            if found is not None:
+                usage.BOOK.set_progress(*found)
+
+        self._server_log.on_line = _progress
+        self._open_prompt_cache(run_port)
 
     def _announce_ready(self, on_ready, base: str, port: int, since: float) -> None:
         preferred = self.backend.default_port
@@ -840,7 +922,16 @@ class Supervisor:
             self.log.info("supervisor", "detached", port=port, model=self.entry.id)
             return LaunchResult(base, self.backend.name, port, 0)
 
-        cmd = self.backend.build_launch_cmd(self.entry, host, port)
+        # Usage tap: spark serves the published port and the runtime moves to a
+        # private loopback one. Health, warmup and the monitor talk to the runtime
+        # directly; consumers and the published health URL go through the tap.
+        public_url, run_host, run_port = url, host, port
+        if self._wants_tap():
+            run_host, run_port = "127.0.0.1", free_loopback_port()
+            url = self.backend.health_url(run_host, run_port)
+        cmd = self.backend.build_launch_cmd(self.entry, run_host, run_port)
+        if cmd and run_port != port:
+            self._start_tap(host, port, run_port)
         if not cmd:
             # Attach-only backends (relay) have nothing to spawn: an unhealthy
             # endpoint is terminal here, not a crash inside Popen([]).
@@ -869,12 +960,17 @@ class Supervisor:
             if not first_spawn:
                 restarts += 1
             first_spawn = False
+            if self._tap is not None:
+                self._tap.loading()  # hold consumer requests until this spawn is ready
             self._spawn(cmd, env)
             try:
                 self._wait_ready(url, self.backend.ready_timeout_s())
                 if self._stop.is_set():
                     break  # Ctrl+C during startup: never announce a server we're stopping
-                self._verify_generation(host, port)
+                self._verify_generation(run_host, run_port)
+                self._prompt_cache_hook("on_start")  # before held requests go
+                if self._tap is not None:
+                    self._tap.ready()
             except (LaunchError, HealthCheckError) as exc:
                 self._terminate()
                 self._raise_if_guard_tripped(exc)
@@ -900,12 +996,13 @@ class Supervisor:
             )
             if not announced:
                 self._announce_ready(on_ready, base, port, t0)
-                self._publish_instance(base, port, url)
+                self._publish_instance(base, port, public_url)
                 announced = True
             ready_at = time.monotonic()
             reason = self._monitor(url)
 
             if reason == "stop_requested":
+                self._prompt_cache_hook("on_stop")
                 self._terminate()
                 self._emit_exit(started_at, port, restarts, graceful=True)
                 return LaunchResult(base, self.backend.name, port, restarts)

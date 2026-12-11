@@ -11,26 +11,18 @@ answers `GET /v1/models` from spark's inventory (registered ∩ present).
 
 from __future__ import annotations
 
-import socket
 import sys
 from importlib.resources import files
 from pathlib import Path
 
 from ..config.schema import ModelEntry
+from ..runner.ports import free_loopback_port as _free_loopback_port
 from .base import Backend, override_flags, register
 from .base import _fill as _fill_token
 
 
 def _proxy_shim() -> Path:
     return Path(str(files("spark.shims") / "openai_filter_proxy.py"))
-
-
-def _free_loopback_port() -> int:
-    """An ephemeral port for the proxied server (same bind-then-release race
-    the supervisor's own port pick accepts; loopback-only)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 @register("mlx_lm")

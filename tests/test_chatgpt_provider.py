@@ -1213,17 +1213,25 @@ def test_legacy_invalid_host_id_is_replaced_not_reused(fake, store, lock):
 
 
 # --- live usage line (`spark run`) ---------------------------------------------------
-def test_usage_endpoint_counts_tokens_and_limit_hits(proxy, fake):
+def test_usage_endpoint_counts_tokens_and_limit_hits(proxy, fake, monkeypatch):
     from spark.shims import provider_proxy as pp
+    from spark.shims import usage
 
-    pp._USAGE.update(requests=0, passthrough=0, input_tokens=0, output_tokens=0, limit_hit_at=None)
+    monkeypatch.setattr(usage, "BOOK", usage.Book("provider"))
+    pp._USAGE.update(limit_hit_at=None)
     _call(proxy, "POST", "/v1/chat/completions", SYMBIOTE_REQ)
     _call(proxy, "POST", "/v1/chat/completions", {**SYMBIOTE_REQ, "stream": True})
     fake.mode = "limit429"
     _call(proxy, "POST", "/v1/chat/completions", SYMBIOTE_REQ)
-    status, snap = _call(proxy, "GET", "/spark/usage")
+    # A reply is booked just after its last byte goes out: poll briefly.
+    for _ in range(50):
+        status, snap = _call(proxy, "GET", "/spark/usage")
+        if snap["requests"] == 3:
+            break
+        time.sleep(0.02)
     assert status == 200
     assert (snap["requests"], snap["input_tokens"], snap["output_tokens"]) == (3, 24, 4)
+    assert (snap["kind"], snap["errors"], snap["uncounted"]) == ("provider", 1, 0)
     assert snap["limit_hit_at"] is not None
     # Only rate-limit-named headers are kept, values length-capped.
     # Only numeric rate-limit headers are kept; x-codex-turn-state (seen live
@@ -1257,7 +1265,7 @@ def test_usage_lines_render_windows_and_fold_restarts():
     assert "limit reached 2m ago" in limit_text({"limit_hit_at": now - 120}, now)
 
     t = UsageTicker()
-    base = dict(passthrough=0, input_tokens=10, output_tokens=5, requests=1)
+    base = dict(uncounted=0, input_tokens=10, output_tokens=5, requests=1)
     t.fold({**base, "started": 1})
     assert t.fold({**base, "started": 2})["input_tokens"] == 20  # restart carried
     assert t.fold({**base, "input_tokens": 11, "started": 2})["input_tokens"] == 21

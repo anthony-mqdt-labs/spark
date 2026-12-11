@@ -56,6 +56,7 @@ from spark.shims.chatgpt_responses import (
     to_chat_chunk,
     to_chat_completion,
 )
+from spark.shims import usage as _usage
 from spark.shims.openai_filter_proxy import _HOP_HEADERS, MAX_BODY_BYTES, _adopted_server
 
 KEY_ENV = "SPARK_PROVIDER_API_KEY"
@@ -79,18 +80,12 @@ _TLS = ssl.create_default_context()  # system trust store, hostname verification
 #: Process-wide config, set once in :func:`main` before the server starts.
 _CFG: dict = {}
 
-#: Running totals served at ``GET /spark/usage`` for ``spark run``'s live line.
-#: SIWC documents no usage-window API, so ``limits`` holds whatever rate-limit
-#: headers upstream actually sends (names below), and ``limit_hit_at`` marks the
-#: last usage-limit refusal. Counters reset with the process; ``started`` lets
-#: the reader notice a restart.
+#: Plan-limit state served at ``GET /spark/usage`` next to the token totals of
+#: :data:`spark.shims.usage.BOOK`. SIWC documents no usage-window API, so
+#: ``limits`` holds whatever rate-limit headers upstream actually sends (names
+#: below), and ``limit_hit_at`` marks the last usage-limit refusal.
 _USAGE_LOCK = threading.Lock()
 _USAGE: dict = {
-    "started": time.time(),
-    "requests": 0,
-    "passthrough": 0,  # forwarded verbatim; their tokens are not parsed
-    "input_tokens": 0,
-    "output_tokens": 0,
     "limits": {},
     "limits_at": None,
     "limit_hit_at": None,
@@ -122,19 +117,20 @@ def _note_limits(headers) -> None:
             _USAGE["limits_at"] = time.time()
 
 
-def _note_usage(usage: dict | None = None, code: object = None) -> None:
-    with _USAGE_LOCK:
-        _USAGE["requests"] += 1
-        if usage:
-            _USAGE["input_tokens"] += int(usage.get("input_tokens") or 0)
-            _USAGE["output_tokens"] += int(usage.get("output_tokens") or 0)
-        if code in _LIMIT_CODES:
+def _note_usage(rec: dict, usage: dict | None = None, code: object = None) -> None:
+    """Attach the reply's token usage to ``rec`` (``_handle`` books it) and
+    mark a usage-limit refusal."""
+    if usage:
+        rec["usage"] = _usage.extract({"usage": usage})
+    if code in _LIMIT_CODES:
+        with _USAGE_LOCK:
             _USAGE["limit_hit_at"] = time.time()
 
 
 def usage_snapshot() -> dict:
     with _USAGE_LOCK:
-        return {**_USAGE, "limits": dict(_USAGE["limits"])}
+        limits = {**_USAGE, "limits": dict(_USAGE["limits"])}
+    return {**limits, **_usage.BOOK.snapshot()}
 
 
 def open_upstream(base_url: str, timeout_s: float) -> tuple[http.client.HTTPConnection, str]:
@@ -245,14 +241,18 @@ class _Handler(BaseHTTPRequestHandler):
         rid = uuid.uuid4().hex[:12]
         split = urllib.parse.urlsplit(self.path)
         rec: dict = {"request_id": rid, "method": self.command, "path": split.path}
+        live = _usage.begin(self.headers, split.path) if self.command == "POST" else None
         try:
             self._dispatch(split, rec)
         finally:
+            _usage.end(live)
             rec["total_ms"] = round((time.monotonic() - t0) * 1000, 1)
             status = rec.get("status", 0)
             level = "info" if 200 <= status < 400 else "warn"
             if rec.get("outcome") != "health":  # the supervisor's 5 s probe; it logs its own
                 _log(level, "request_forwarded", **rec)
+            if self.command == "POST":
+                _usage.record_reply(self.headers, split.path, status, rec.get("usage"))
 
     def _dispatch(self, split: urllib.parse.SplitResult, rec: dict) -> None:
         if not _host_is_loopback(self.headers.get("Host", "")):
@@ -371,10 +371,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         conn, resp = sent_req
         rec["status"] = resp.status
-        # ponytail: passthrough bodies are relayed unparsed, so only counted;
-        # parse the final usage chunk here if API-key providers need token totals.
-        with _USAGE_LOCK:
-            _USAGE["passthrough"] += 1
+        scan = _usage.Scanner(resp.getheader("Content-Type")) if self.command == "POST" else None
         sent = 0
         try:
             self.send_response(resp.status)
@@ -388,6 +385,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 sent += len(chunk)
+                if scan is not None:
+                    scan.feed(chunk)
             rec["outcome"] = "ok"
         except (OSError, http.client.HTTPException) as exc:
             # Client hung up, or upstream died/timed out mid-stream.
@@ -395,6 +394,8 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             rec["resp_bytes"] = sent
             conn.close()
+            if scan is not None and (found := scan.finish()) is not None:
+                rec["usage"] = found
 
     def _chat_via_responses(self, body: bytes, rec: dict) -> None:
         """Chat Completions in → Responses (stream) upstream → Chat out.
@@ -431,7 +432,7 @@ class _Handler(BaseHTTPRequestHandler):
                     err = json.loads(raw).get("error") or {}
                 except (ValueError, AttributeError):
                     err = {}
-                _note_usage(code=err.get("code") if isinstance(err, dict) else None)
+                _note_usage(rec, code=err.get("code") if isinstance(err, dict) else None)
                 if isinstance(err, dict) and err.get("code"):
                     rec["code"] = err["code"]
                     if err["code"] == "subscription_sharing_unsupported_capability":
@@ -468,7 +469,7 @@ class _Handler(BaseHTTPRequestHandler):
         if col.error is not None:
             status = error_status(col.error)
             rec.update(status=status, outcome="response_failed", code=col.error.get("code"))
-            _note_usage(col.usage, col.error.get("code"))
+            _note_usage(rec, col.usage, col.error.get("code"))
             if col.error.get("code") == "subscription_sharing_unsupported_capability":
                 _log("error", "translation_gap", param=col.error.get("param"), dropped=dropped)
             self._json(status, {"error": col.error})
@@ -480,7 +481,7 @@ class _Handler(BaseHTTPRequestHandler):
         out = to_chat_completion(
             req["model"], col.text, col.usage, col.finish, rec["request_id"], col.tool_calls
         )
-        _note_usage(col.usage)
+        _note_usage(rec, col.usage)
         rec.update(
             status=200,
             outcome="ok",
@@ -543,7 +544,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._sse_done()
             return
         if col.error is not None:
-            _note_usage(col.usage, col.error.get("code"))
+            _note_usage(rec, col.usage, col.error.get("code"))
             rec.update(
                 status=error_status(col.error),
                 outcome="response_failed",
@@ -561,7 +562,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._sse(to_chat_chunk(model, rid, {}, col.finish, col.usage))
         self._sse_done()
-        _note_usage(col.usage)
+        _note_usage(rec, col.usage)
         rec.update(
             status=200,
             outcome="ok",
@@ -617,6 +618,7 @@ def main(argv=None) -> int:
     from spark.redaction import register_secret_value
 
     key = os.environ.pop(KEY_ENV, "").strip()
+    _usage.BOOK.kind = "provider"
     _CFG.update(
         component=args.component,
         telemetry=_init_telemetry(args.component),

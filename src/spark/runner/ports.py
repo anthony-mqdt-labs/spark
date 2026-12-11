@@ -44,6 +44,14 @@ def reserve_port(host: str, port: int) -> socket.socket:
     return s
 
 
+def free_loopback_port() -> int:
+    """An ephemeral loopback port for a server spark fronts (same bind-then-release
+    race the supervisor's own port pick accepts; loopback-only)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def _pick_port(host: str, preferred: int, lo: int, hi: int) -> int:
     if _port_free(host, preferred):
         return preferred

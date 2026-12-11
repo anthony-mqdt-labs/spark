@@ -8,6 +8,7 @@ resolution). This keeps launch *flags* in config (data) and launch *logic* minim
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Type
 
 from ..config.schema import ModelEntry, RuntimeDef, SparkConfig
@@ -162,6 +163,20 @@ class Backend:
 
     def ready_timeout_s(self) -> float:
         return self.rt.server.ready_timeout_s
+
+    def parse_progress(self, line: str) -> tuple[int, int, float] | None:
+        """``(done, total, tokens_per_s)`` if a server log line reports prompt
+        progress; runtimes that report none keep this default."""
+        return None
+
+    # -- prompt-cache persistence -----------------------------------------------
+    def prompt_cache_dir(self, entry: ModelEntry) -> Path | None:
+        """Where saved prompt caches live for this model, or None (feature off)."""
+        return None
+
+    def slot_io(self, host: str, port: int, action: str, filename: str) -> tuple[int, dict]:
+        """Save/restore the server's slot to/from ``filename`` in that directory."""
+        return 0, {}
 
     # -- readiness --------------------------------------------------------------
     def warmup(self, entry: ModelEntry, host: str, port: int, timeout_s: float) -> tuple[bool, str]:
